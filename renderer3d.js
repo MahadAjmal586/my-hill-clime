@@ -207,6 +207,7 @@ const TERRAIN_FS = `${GLSL_HEAD}${GLSL_LIGHT}${GLSL_TONE}
 in vec3 vPos, vNormal;
 in vec2 vWall;
 uniform vec3 uBiomeEnd;
+uniform float uCycle; // endless course length of one biome round, or 0
 uniform vec3 uSurface[4];
 uniform vec3 uSubsurface[4];
 out vec4 outColor;
@@ -229,8 +230,10 @@ void main() {
 
   // Biome weights with a ragged border
   float z = vPos.z + (mid.r - 0.5) * 9.0;
-  vec3 past = smoothstep(uBiomeEnd - 2.0, uBiomeEnd + 2.0, vec3(z));
+  float wrapped = uCycle > 0.0 && z > 0.0 ? mod(z, uCycle) : z;
+  vec3 past = smoothstep(uBiomeEnd - 2.0, uBiomeEnd + 2.0, vec3(wrapped));
   vec4 w = vec4(1.0 - past.x, past.x * (1.0 - past.y), past.y * (1.0 - past.z), past.z);
+  if (uCycle > 0.0) w = mix(w, vec4(1.0, 0.0, 0.0, 0.0), smoothstep(uCycle - 4.0, uCycle, wrapped));
 
   vec3 surface = uSurface[0] * w.x + uSurface[1] * w.y + uSurface[2] * w.z + uSurface[3] * w.w;
   vec3 sub = uSubsurface[0] * w.x + uSubsurface[1] * w.y + uSubsurface[2] * w.z + uSubsurface[3] * w.w;
@@ -449,6 +452,8 @@ uniform vec3 uRight, uUp, uFwd; // camera basis in cockpit space
 uniform vec3 uLens;
 uniform vec4 uGlass; // rain, time, speed ratio, aspect
 uniform vec2 uWiper; // phase, rate
+uniform vec2 uHurt;  // body damage 0-1, hit flash 0-1
+uniform sampler2D uNoise;
 out vec4 outColor;
 
 vec3 hash3(vec2 p) {
@@ -526,8 +531,25 @@ void main() {
   vec3 glow = textureLod(uScene, uv, 4.0).rgb * 0.6 + textureLod(uScene, uv, 5.5).rgb * 0.4;
   col += max(glow - 0.55, 0.0) * 0.4;
 
+  // Windshield cracks spread from two impact points as the body takes damage
+  if (uHurt.x > 0.3) {
+    vec3 ray = uRight * (vNdc.x / uLens.x) + uUp * ((vNdc.y - uLens.z) / uLens.y) + uFwd;
+    vec2 q = ray.xy / max(ray.z, 0.2);
+    for (int i = 0; i < 2; i++) {
+      vec2 d = q - (i == 0 ? vec2(0.52, 0.2) : vec2(-0.36, 0.08));
+      float r = length(d);
+      float a = atan(d.y, d.x) * 2.5465 + texture(uNoise, d * 0.7 + float(i) * 0.3).r * 0.9;
+      float reach = (uHurt.x - 0.3 - float(i) * 0.25) * 0.75;
+      float spoke = abs(fract(a) - 0.5) * r;
+      float ring = abs(fract(r * 11.0 + floor(a) * 0.37) - 0.5) / 11.0;
+      float line = smoothstep(0.0022, 0.0006, spoke) + smoothstep(0.0016, 0.0004, ring) * step(r, reach * 0.5);
+      col = mix(col, vec3(0.86, 0.91, 0.95), clamp(line, 0.0, 1.0) * 0.6 * step(r, reach));
+    }
+  }
+
   vec2 v = vNdc * vec2(0.9, 0.8);
   col *= 1.0 - smoothstep(0.45, 1.5, length(v)) * (0.25 + uGlass.z * 0.5);
+  col = mix(col, vec3(0.75, 0.05, 0.03), uHurt.y * smoothstep(0.35, 1.5, length(v)) * 0.75);
   outColor = vec4(col, 1.0);
 }`;
 
@@ -734,7 +756,7 @@ function terrainHeight(x, z) {
   const here = HILL_HEIGHT[getBiomeAt(z - 12).id];
   const next = HILL_HEIGHT[getBiomeAt(z + 12).id];
   const biome = getBiomeAt(z);
-  const blend = here === next ? 0 : smoothstep01((z - (getBiomeAt(z - 12).endM - 12)) / 24);
+  const blend = here === next ? 0 : smoothstep01((z - (getBiomeEnd(z - 12) - 12)) / 24);
   const height = here + (next - here) * blend;
   const rolling = valueNoise(x * 0.04 + 40, z * 0.034) * 1.2 + valueNoise(x * 0.11 + 9, z * 0.1) * 0.35 - 0.38;
   const craggy = biome.id === "rock" ? Math.abs(valueNoise(x * 0.16, z * 0.15) - 0.5) * 7 : 0;
@@ -895,7 +917,7 @@ function addScenery(mesh, holes, z0, z1) {
       const pz = z + hash01(seed) * 1.6;
       if (holes.some((h) => pz > h.startM - 4 && pz < h.endM + 4)) continue;
       const spread = hash01(seed + 1);
-      const x = side * (7.2 + spread * spread * 55);
+      const x = side * (8 + spread * spread * 55);
       const y = terrainHeight(x, pz);
       const pick = hash01(seed + 2);
       const size = 0.35 + hash01(seed + 3) ** 2 * 1.7;
@@ -923,7 +945,7 @@ function addScenery(mesh, holes, z0, z1) {
   for (let z = Math.ceil(z0 / 20) * 20; z < z1; z += 20) {
     if (holes.some((h) => z > h.startM - 2 && z < h.endM + 2)) continue;
     for (const side of [-1, 1]) {
-      const x = side * 5.5;
+      const x = side * 7.4; // just outside the bank that stops the jeep
       const y = terrainHeight(x, z);
       mesh.box([x, y + 0.45, z], [0.12, 1, 0.07], "#e8edf2");
       mesh.box([x, y + 0.78, z - 0.04], [0.09, 0.16, 0.03], side < 0 ? "#ff7a1a" : "#ffd9a0", { glow: 1.1 });
@@ -1018,6 +1040,78 @@ function addStopZone(mesh, zone) {
   }
 }
 
+/** Two pairs of blue posts for the steering lesson. */
+function addGates(mesh, gates, halfWidth) {
+  for (const gate of gates) {
+    const y = getBaseTerrainY(gate.z);
+    for (const side of [-1, 1]) {
+      const x = gate.x + side * (halfWidth + 0.15);
+      mesh.tube([x, y - 0.2, gate.z], [x, y + 2.8, gate.z], 0.1, 0.1, "#2f8cff", { glow: 0.5 });
+    }
+    mesh.box([gate.x, y + 2.9, gate.z], [halfWidth * 2 + 0.5, 0.45, 0.1], "#2f8cff", { glow: 0.6 });
+  }
+}
+
+/** Ice, bog, or soft sand draped over the road with a ragged edge. */
+function buildPatch(h) {
+  const mesh = new MeshBuilder();
+  const look = {
+    ice: { color: "#3f93bd", rim: "#8cc9e4", gloss: 0.9, glow: 0 },
+    bog: { color: "#1c1109", rim: "#3a2413", gloss: 0.95, glow: 0 },
+    soft: { color: "#f3d9a0", rim: "#d8b36c", gloss: 0.05, glow: 0.04 },
+  }[h.kind];
+  const sides = 36;
+  const edge = (a, k) => {
+    const r = k * (0.88 + 0.2 * valueNoise(Math.cos(a) * 2 + h.z, Math.sin(a) * 2 + 7));
+    const x = h.x + Math.cos(a) * h.halfW * r;
+    const z = h.z + Math.sin(a) * h.halfL * r;
+    const mound = h.kind === "soft" ? (1 - k) * 0.35 + Math.sin(z * 4) * 0.03 * (1 - k) : 0;
+    return [x, terrainHeight(x, z) + 0.07 + mound, z];
+  };
+  const rings = [0, 0.35, 0.65, 0.86, 1];
+  for (let j = 0; j < rings.length - 1; j++) {
+    for (let i = 0; i < sides; i++) {
+      const a0 = (i / sides) * Math.PI * 2;
+      const a1 = ((i + 1) / sides) * Math.PI * 2;
+      const up = [0, 1, 0];
+      const opts = h.kind === "soft" ? { gloss: look.gloss, glow: look.glow, outward: [h.x, -99, h.z] } : { gloss: look.gloss, glow: look.glow, normals: [up, up, up] };
+      mesh.quad(edge(a0, rings[j]), edge(a1, rings[j]), edge(a1, rings[j + 1]), edge(a0, rings[j + 1]), j === 3 ? look.rim : look.color, opts);
+    }
+  }
+  return mesh.data;
+}
+
+/** Boulder or log, centered on the origin. */
+function buildSolidHazard(kind, biomeId) {
+  const mesh = new MeshBuilder();
+  if (kind === "log") {
+    mesh.tube([-1.7, 0, 0], [1.7, 0, 0], 0.36, 0.31, "#5d4029", { sides: 12 });
+    mesh.tube([-1.74, 0, 0], [-1.7, 0, 0], 0.3, 0.3, "#b88f5f", { sides: 12 });
+    mesh.tube([1.7, 0, 0], [1.74, 0, 0], 0.26, 0.26, "#b88f5f", { sides: 12 });
+    mesh.tube([0.6, 0.2, 0], [0.9, 0.75, 0.1], 0.09, 0.04, "#5d4029", { sides: 6 });
+    return mesh.data;
+  }
+  const color = { sand: "#8d6238", snow: "#8ea3b3", mud: "#5b4a3b", rock: "#6f777d" }[biomeId];
+  const big = kind === "roller" ? 1.15 : 1;
+  mesh.boulder([0, 0, 0], [0.95 * big, 0.9 * big, 0.95 * big], 5, (n) => linearColor(biomeId === "snow" && n[1] > 0.4 ? "#f2f8fd" : color));
+  return mesh.data;
+}
+
+/** Blue toolbox with a white cross. */
+function buildRepairKit() {
+  const mesh = new MeshBuilder();
+  const opts = { gloss: 0.6, glow: 0.35 };
+  mesh.box([0, 0, 0], [0.9, 0.55, 0.42], "#1d5fd6", opts);
+  mesh.box([0, 0.3, 0], [0.94, 0.07, 0.46], "#123f94", opts);
+  for (const z of [-0.22, 0.22]) {
+    mesh.box([0, 0, z], [0.34, 0.11, 0.02], "#ffffff", { glow: 0.6 });
+    mesh.box([0, 0, z], [0.11, 0.34, 0.02], "#ffffff", { glow: 0.6 });
+  }
+  for (const x of [-0.18, 0.18]) mesh.tube([x, 0.33, 0], [x, 0.46, 0], 0.03, 0.03, "#c9d3de", opts);
+  mesh.tube([-0.2, 0.47, 0], [0.2, 0.47, 0], 0.035, 0.035, "#c9d3de", opts);
+  return mesh.data;
+}
+
 /** Bridge at rest; the vertex shader adds sag, sway, and collapse. */
 function buildBridge(bridge) {
   const mesh = new MeshBuilder();
@@ -1066,6 +1160,10 @@ function buildCanister() {
 
 // Cockpit space: driver's eye at the origin, x right, y up, z forward
 const WHEEL = { center: [0, -0.43, 0.58], radius: 0.185, rim: 0.0155, tilt: 0.38, grip: 0.98 };
+const MIRRORS = [
+  { unit: 5, width: 640, height: 160, center: [0.4, 0.2, 0.8535], size: [0.256, 0.066], zoom: 1.9, turn: 0 },
+  { unit: 6, width: 320, height: 236, center: [-1.04, -0.07, 1.0255], size: [0.196, 0.146], zoom: 2, turn: 0.16 },
+];
 const WIPER_PIVOTS = [[0.02, -0.26], [0.66, -0.26]];
 const ELBOW = [0.34, -0.74, 0.12];
 
@@ -1093,13 +1191,6 @@ function buildJeepExterior() {
   // Driver's door mirror
   mesh.tube([-0.84, -0.2, 1.02], [-0.98, -0.13, 1.06], 0.012, 0.012, "#14181d");
   mesh.box([-1.04, -0.07, 1.06], [0.22, 0.17, 0.06], "#1a1f26", { gloss: 0.5 });
-  return mesh.data;
-}
-
-function buildMirrors() {
-  const mesh = new MeshBuilder();
-  mesh.box([-1.04, -0.07, 1.025], [0.19, 0.14, 0.006], "#d8e4f0", { gloss: 0.9, glow: 0.35 });
-  mesh.box([0.4, 0.2, 0.853], [0.25, 0.062, 0.006], "#d8e4f0", { gloss: 0.9, glow: 0.35 });
   return mesh.data;
 }
 
@@ -1135,6 +1226,10 @@ function buildInterior() {
   mesh.box([0, -0.425, 0.768], [0.35, 0.16, 0.012], "#08090b", { gloss: 0.4 });
   mesh.box([0, -0.505, 0.742], [0.35, 0.02, 0.03], trim);
 
+  // Gyroscope housing
+  mesh.tube([-0.46, -0.42, 0.78], [-0.46, -0.42, 0.75], 0.094, 0.088, "#8f9aa6", { sides: 36, gloss: 0.8 });
+  mesh.tube([-0.46, -0.42, 0.752], [-0.46, -0.42, 0.7485], 0.083, 0.083, "#07080a", { sides: 36 });
+
   // Center screen bezel, knobs, switches
   mesh.box([0.47, -0.415, 0.765], [0.3, 0.185, 0.03], "#0a0c0f", { gloss: 0.6 });
   for (const [x, w] of [[0.318, 0.004], [0.622, 0.004]]) mesh.box([x, -0.415, 0.75], [w, 0.185, 0.012], "#9aa5b1", { gloss: 0.8 });
@@ -1144,7 +1239,7 @@ function buildInterior() {
   }
 
   // Round air vents with slats
-  for (const x of [-0.33, -0.6, 0.71, 1.24]) {
+  for (const x of [-0.68, 0.71, 1.24]) {
     const c = [x, -0.41, 0.762];
     mesh.tube(c, [x, -0.41, 0.742], 0.058, 0.054, "#8f9aa6", { sides: 22, gloss: 0.8 });
     mesh.tube([x, -0.41, 0.745], [x, -0.41, 0.74], 0.047, 0.047, "#07080a", { sides: 22 });
@@ -1305,10 +1400,10 @@ function drawCluster(c, w, h, env) {
   const jeep = state.jeep;
   const kmh = Math.abs(jeep.speed) * 3.6;
   const throttle = state.keys.forward;
-  const ratio = Math.min(1, kmh / (CONFIG.MAX_FORWARD_SPEED * 3.6));
-  const gear = jeep.speed < -0.3 ? "R" : kmh < 2 ? "N" : String(Math.min(5, 1 + Math.floor(ratio * 4.99)));
-  const inGear = gear === "R" || gear === "N" ? ratio : (ratio * 4.99) % 1;
-  const rpm = 0.12 + inGear * 0.5 + (throttle ? 0.18 : 0) + Math.sin(state.elapsedTime * 31) * 0.006;
+  const gearTop = CONFIG.GEARS.TOP[jeep.gear - 1];
+  const spinning = jeep.stuck && (throttle || state.keys.backward) ? 0.7 : 0; // wheels spin in the mud
+  const revs = jeep.speed < 0 ? -jeep.speed / CONFIG.MAX_REVERSE_SPEED : jeep.speed / gearTop;
+  const rpm = Math.min(0.97, 0.11 + Math.max(spinning, revs * 0.74) + (throttle ? 0.05 : 0)) + Math.sin(state.elapsedTime * 31) * 0.006;
   const fuel = state.fuel / 100;
   const lowFuel = state.fuel < CONFIG.LOW_FUEL_THRESHOLD;
 
@@ -1379,20 +1474,32 @@ function drawCluster(c, w, h, env) {
   const cx = w * 0.5;
   c.fillStyle = "#ffffff";
   c.font = `700 ${Math.round(h * 0.25)}px system-ui, sans-serif`;
-  c.fillText(String(Math.round(kmh)), cx, h * 0.24);
-  c.fillStyle = "#fbbf24";
+  c.fillText(String(Math.round(kmh)), cx, h * 0.17);
+  const manual = state.settings.gears === "manual";
+  const shift = !manual || jeep.speed < 1 ? "" : revs > 0.92 && jeep.gear < 5 ? " ▲" : revs < CONFIG.GEARS.LUG_BELOW && jeep.gear > 1 ? " ▼" : "";
+  c.fillStyle = shift ? "#4ade80" : "#fbbf24";
   c.font = `700 ${Math.round(h * 0.13)}px system-ui, sans-serif`;
-  c.fillText(`Gear ${gear}`, cx, h * 0.45);
-  const barW = w * 0.17;
-  const barX = cx - barW / 2;
-  c.fillStyle = "#212a34";
-  c.fillRect(barX, h * 0.58, barW, h * 0.075);
+  c.fillText(getGearLabel() + shift, cx, h * 0.35);
   const blink = !lowFuel || Math.sin(state.elapsedTime * 8) > -0.2;
-  c.fillStyle = lowFuel ? (blink ? "#ff4d3d" : "#5a1c17") : "#34d399";
-  c.fillRect(barX, h * 0.58, barW * fuel, h * 0.075);
-  c.fillStyle = lowFuel ? "#ff8a80" : "#cfe0ef";
-  c.font = `600 ${Math.round(h * 0.085)}px system-ui, sans-serif`;
-  c.fillText(`Fuel ${Math.ceil(state.fuel)}%`, cx, h * 0.72);
+  const hurt = state.health < CONFIG.HEALTH.LIMP_BELOW;
+  const bars = [
+    ["Fuel", fuel, lowFuel ? (blink ? "#ff4d3d" : "#5a1c17") : "#34d399"],
+    ["Body", state.health / CONFIG.HEALTH.MAX, hurt ? "#ff4d3d" : "#60a5fa"],
+  ];
+  const barW = w * 0.19;
+  bars.forEach(([name, value, color], i) => {
+    const y = h * (0.44 + i * 0.13);
+    c.fillStyle = "#212a34";
+    c.fillRect(cx - barW / 2, y, barW, h * 0.11);
+    c.fillStyle = color;
+    c.fillRect(cx - barW / 2, y, barW * Math.max(0, value), h * 0.11);
+    c.fillStyle = "#ffffff";
+    c.font = `700 ${Math.round(h * 0.08)}px system-ui, sans-serif`;
+    c.shadowColor = "#000000";
+    c.shadowBlur = 6;
+    c.fillText(`${name} ${Math.ceil(value * 100)}%`, cx, y + h * 0.06);
+    c.shadowBlur = 0;
+  });
 
   // Warning lamps: low fuel, headlights, wipers, hazard ahead
   const lamps = [
@@ -1405,8 +1512,76 @@ function drawCluster(c, w, h, env) {
   lamps.forEach(([name, on, color], i) => {
     c.fillStyle = on ? color : "#222a33";
     const x = cx + (i % 2 ? 1 : -1) * w * 0.045;
-    c.fillText(name, x, h * (i < 2 ? 0.85 : 0.93));
+    c.fillText(name, x, h * (i < 2 ? 0.87 : 0.945));
   });
+}
+
+/** Gyroscope: artificial horizon with the jeep's pitch and roll, plus steering input. */
+function drawGyroscope(c, w, h) {
+  const jeep = state.jeep;
+  const cx = w / 2;
+  const cy = h / 2;
+  const r = w * 0.485;
+  const pitchDeg = (jeep.pitch * 180) / Math.PI;
+  const rollDeg = (jeep.roll * 180) / Math.PI;
+  const perDeg = r / 42;
+  c.fillStyle = "#07080a";
+  c.fillRect(0, 0, w, h);
+
+  c.save();
+  c.beginPath();
+  c.arc(cx, cy, r, 0, Math.PI * 2);
+  c.clip();
+  c.translate(cx, cy);
+  c.rotate(-jeep.roll * 1.8); // exaggerated so small leans are readable
+  c.translate(0, pitchDeg * perDeg);
+  const far = 190 * perDeg;
+  c.fillStyle = "#2f7fc4";
+  c.fillRect(-w, -far, w * 2, far);
+  c.fillStyle = "#7a4d26";
+  c.fillRect(-w, 0, w * 2, far);
+  c.fillStyle = "#ffffff";
+  c.fillRect(-w, -2, w * 2, 4);
+  c.textAlign = "center";
+  c.textBaseline = "middle";
+  c.font = `600 ${Math.round(w * 0.06)}px system-ui, sans-serif`;
+  for (let d = -180; d <= 180; d += 10) {
+    if (!d) continue;
+    const half = d % 20 ? w * 0.07 : w * 0.13;
+    c.fillRect(-half, -d * perDeg - 1.5, half * 2, 3);
+    if (d % 20 === 0) c.fillText(String(Math.abs(d)), half + w * 0.06, -d * perDeg);
+  }
+  c.restore();
+
+  // Fixed jeep symbol, and a red ring when it leans dangerously
+  c.strokeStyle = "#ffb020";
+  c.lineWidth = w * 0.022;
+  c.beginPath();
+  c.moveTo(cx - w * 0.27, cy);
+  c.lineTo(cx - w * 0.1, cy);
+  c.lineTo(cx - w * 0.05, cy + w * 0.05);
+  c.moveTo(cx + w * 0.27, cy);
+  c.lineTo(cx + w * 0.1, cy);
+  c.lineTo(cx + w * 0.05, cy + w * 0.05);
+  c.stroke();
+  const danger = Math.max(Math.abs(pitchDeg), Math.abs(rollDeg)) > 35;
+  c.strokeStyle = danger ? "#ff4d3d" : "#39424d";
+  c.lineWidth = w * (danger ? 0.05 : 0.025);
+  c.beginPath();
+  c.arc(cx, cy, r - c.lineWidth / 2, 0, Math.PI * 2);
+  c.stroke();
+
+  c.textAlign = "center";
+  c.textBaseline = "middle";
+  c.fillStyle = "rgba(5, 8, 12, 0.78)";
+  c.fillRect(cx - w * 0.3, h * 0.74, w * 0.6, h * 0.1);
+  c.fillStyle = "#ffffff";
+  c.font = `700 ${Math.round(w * 0.06)}px system-ui, sans-serif`;
+  c.fillText(`Pitch ${Math.round(pitchDeg)}°  Roll ${Math.round(rollDeg)}°`, cx, h * 0.792);
+  c.fillStyle = "#1b222b";
+  c.fillRect(cx - w * 0.2, h * 0.875, w * 0.4, h * 0.03);
+  c.fillStyle = "#ffb020";
+  c.fillRect(cx + jeep.steer * w * 0.18 - w * 0.02, h * 0.86, w * 0.04, h * 0.06);
 }
 
 /** Center screen: ground profile ahead with hazards, plus biome, weather, and progress. */
@@ -1461,9 +1636,22 @@ function drawRouteScreen(c, w, h, env) {
     c.font = `700 ${Math.round(h * 0.075)}px system-ui, sans-serif`;
     c.fillText(hole.isBridge ? "Bridge" : "Gap", Math.min(w * 0.88, Math.max(w * 0.1, toX((hole.startM + hole.endM) / 2))), h * 0.26);
   }
-  c.fillStyle = "#ff4d3d";
+  for (const hazard of state.hazards) {
+    const x = toX(hazard.z);
+    if (!hazard.shown || hazard.hit || x < 0 || x > w) continue;
+    const y = toY(getBaseTerrainY(hazard.z));
+    c.fillStyle = { soft: "#ffe2a8", ice: "#4cc9f0", bog: "#120a04" }[hazard.kind] || "#ff9b3d";
+    if (HAZARD_KINDS[hazard.kind].solid) {
+      c.beginPath();
+      c.arc(x, y - 7, 8, 0, Math.PI * 2);
+      c.fill();
+    } else {
+      c.fillRect(x - 14, y, 28, 10);
+    }
+  }
   for (const can of state.canisters) {
     const x = toX(can.z);
+    c.fillStyle = can.kind === "repair" ? "#60a5fa" : "#ff4d3d";
     if (!can.collected && x > 0 && x < w) c.fillRect(x - 6, toY(can.y) - 14, 12, 16);
   }
   const jx = toX(jeep.z);
@@ -1480,11 +1668,11 @@ function drawRouteScreen(c, w, h, env) {
   c.fillStyle = "#1d3442";
   c.fillRect(w * 0.05, h * 0.895, w * 0.55, h * 0.05);
   c.fillStyle = "#38bdf8";
-  c.fillRect(w * 0.05, h * 0.895, w * 0.55 * Math.max(0, Math.min(1, jeep.z / track.lengthM)), h * 0.05);
+  c.fillRect(w * 0.05, h * 0.895, w * 0.55 * Math.max(0, Math.min(1, track.endless ? (jeep.z % BLOCK_M) / BLOCK_M : jeep.z / track.lengthM)), h * 0.05);
   c.textAlign = "right";
   c.fillStyle = "#e6f4ff";
   c.font = `700 ${Math.round(h * 0.085)}px system-ui, sans-serif`;
-  c.fillText(`${Math.max(0, Math.ceil(track.lengthM - jeep.z))} m left`, w * 0.96, h * 0.925);
+  c.fillText(track.endless ? `${Math.max(0, Math.floor(jeep.z))} m` : `${Math.max(0, Math.ceil(track.lengthM - jeep.z))} m left`, w * 0.96, h * 0.925);
 }
 
 /* --------------------------------------------------------------- renderer */
@@ -1638,7 +1826,7 @@ function createRenderer3D(canvas) {
     return texture;
   }
 
-  // Texture units stay fixed: 0 noise, 1 shadow, 2 scene, 3 cluster, 4 route screen
+  // Texture units stay fixed: 0 noise, 1 shadow, 2 scene, 3 cluster, 4 route screen, 5-6 mirrors, 7 gyroscope
   createTexture(0, gl.LINEAR_MIPMAP_LINEAR, gl.LINEAR, gl.REPEAT);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 256, 256, 0, gl.RGBA, gl.UNSIGNED_BYTE, createNoisePixels(256));
   gl.generateMipmap(gl.TEXTURE_2D);
@@ -1650,16 +1838,22 @@ function createRenderer3D(canvas) {
   gl.bindFramebuffer(gl.FRAMEBUFFER, shadowTarget);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowTexture, 0);
 
-  function createPanel(unit, width, height, paint, quad) {
+  function createPanel(unit, width, height, paint, quad, round = false) {
     const art = document.createElement("canvas");
     art.width = width;
     art.height = height;
     createTexture(unit, gl.LINEAR_MIPMAP_LINEAR, gl.LINEAR, gl.CLAMP_TO_EDGE);
     const [cx, cy, z, w, h, lean] = quad;
     const at = (u, v) => [cx + (u - 0.5) * w, cy + (0.5 - v) * h, z + (0.5 - v) * lean, u, v];
+    const rim = (i) => at(0.5 + 0.49 * Math.cos((i / 20) * Math.PI), 0.5 + 0.49 * Math.sin((i / 20) * Math.PI));
     return {
       unit, paint, art, art2d: art.getContext("2d"),
-      mesh: createMesh([at(0, 0), at(1, 0), at(1, 1), at(0, 0), at(1, 1), at(0, 1)].flat(), [3, 2]),
+      mesh: createMesh(
+        round
+          ? Array.from({ length: 40 }, (_, i) => [at(0.5, 0.5), rim(i), rim(i + 1)]).flat(2)
+          : [at(0, 0), at(1, 0), at(1, 1), at(0, 0), at(1, 1), at(0, 1)].flat(),
+        [3, 2]
+      ),
     };
   }
 
@@ -1673,12 +1867,16 @@ function createRenderer3D(canvas) {
   const panels = [
     createPanel(3, 1024, 460, drawCluster, [0, -0.427, 0.742, 0.31, 0.139, 0.012]),
     createPanel(4, 640, 380, drawRouteScreen, [0.47, -0.415, 0.747, 0.272, 0.161, 0]),
+    createPanel(7, 384, 384, drawGyroscope, [-0.46, -0.42, 0.747, 0.166, 0.166, 0], true),
   ];
 
   const meshes = {
     canister: createMesh(buildCanister()),
+    repair: createMesh(buildRepairKit()),
+    log: createMesh(buildSolidHazard("log", "mud")),
+    rocks: Object.fromEntries(BIOME_LIST.map((b) => [b.id, createMesh(buildSolidHazard("rock", b.id))])),
+    roller: createMesh(buildSolidHazard("roller", "rock")),
     exterior: createMesh(buildJeepExterior()),
-    mirrors: createMesh(buildMirrors()),
     interior: createMesh(buildInterior()),
     wiper: createMesh(buildWiper()),
     wheel: createMesh(buildWheelAndHands()),
@@ -1691,6 +1889,22 @@ function createRenderer3D(canvas) {
   const spriteData = new Float32Array(MAX_SPRITES * 8);
   const sprites = createMesh(spriteData, [4, 4], { divisor: 1, usage: gl.DYNAMIC_DRAW });
   const emptyVao = gl.createVertexArray();
+
+  // Each mirror shows its own small render of the road behind, flipped left to right
+  const mirrors = MIRRORS.map((spec) => {
+    const texture = createTexture(spec.unit, gl.LINEAR, gl.LINEAR, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, spec.width, spec.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    const depth = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, spec.width, spec.height);
+    const target = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+    const [cx, cy, z] = spec.center;
+    const at = (u, v) => [cx + (u - 0.5) * spec.size[0], cy + (v - 0.5) * spec.size[1], z - 0.004, 1 - u, v];
+    return { ...spec, target, mesh: createMesh([at(0, 0), at(1, 0), at(1, 1), at(0, 0), at(1, 1), at(0, 1)].flat(), [3, 2]) };
+  });
 
   /* ---- render targets */
 
@@ -1743,32 +1957,76 @@ function createRenderer3D(canvas) {
   let world = null;
 
   function setTrack(nextTrack) {
-    if (!worlds.has(nextTrack.id)) worlds.set(nextTrack.id, buildWorld(nextTrack));
-    world = worlds.get(nextTrack.id);
+    if (world && world.source !== nextTrack && world.source.endless) disposeWorld(world);
+    if (nextTrack.endless) {
+      world = createWorld(nextTrack);
+    } else {
+      if (!worlds.has(nextTrack.id)) worlds.set(nextTrack.id, createWorld(nextTrack));
+      world = worlds.get(nextTrack.id);
+    }
   }
 
-  function buildWorld(source) {
-    const chunks = [];
-    for (let z = -80; z < source.lengthM + R.VIEW_DISTANCE_M; z += R.CHUNK_M) {
-      const end = z + R.CHUNK_M;
-      const props = new MeshBuilder();
-      addScenery(props, source.holes, z, end);
-      for (const hole of source.holes) {
-        if (hole.startM >= z && hole.startM < end) addHazardMarkers(props, hole);
-      }
-      if (source.lengthM >= z && source.lengthM < end) addGoalArch(props, source.lengthM);
-      if (source.id === "training") {
-        const zone = CONFIG.TRAINING.STOP_ZONE;
-        if (zone.startM >= z && zone.startM < end) addStopZone(props, zone);
-      }
-      chunks.push({ z0: z, z1: end, terrain: createMesh(buildTerrainChunk(source.holes, z, end)), props: createMesh(props.data) });
+  function createWorld(source) {
+    const result = { source, chunks: [], builtTo: -80, bridges: new Map(), patches: new Map() };
+    const end = source.endless ? R.VIEW_DISTANCE_M + R.CHUNK_M : source.lengthM + R.VIEW_DISTANCE_M;
+    while (result.builtTo < end) addChunk(result);
+    return result;
+  }
+
+  function deleteMesh(mesh) {
+    gl.deleteBuffer(mesh.buffer);
+    gl.deleteVertexArray(mesh.vao);
+  }
+
+  function disposeWorld(old) {
+    for (const chunk of old.chunks) {
+      deleteMesh(chunk.terrain);
+      deleteMesh(chunk.props);
     }
-    const bridges = new Map();
-    for (const def of source.bridges) {
-      const line = { ...def, yStart: getBaseTerrainY(def.startM), yEnd: getBaseTerrainY(def.endM) };
-      bridges.set(def.id, createMesh(buildBridge(line)));
+    for (const mesh of [...old.bridges.values(), ...old.patches.values()]) deleteMesh(mesh);
+  }
+
+  function addChunk(target) {
+    const { source } = target;
+    const z = target.builtTo;
+    const end = z + R.CHUNK_M;
+    const props = new MeshBuilder();
+    addScenery(props, source.holes, z, end);
+    for (const hole of source.holes) {
+      if (hole.startM >= z && hole.startM < end) addHazardMarkers(props, hole);
     }
-    return { chunks, bridges, biomeEnd: source.biome ? [1e5, 2e5, 3e5] : BIOME_LIST.slice(0, 3).map((b) => b.endM) };
+    if (source.lengthM >= z && source.lengthM < end) addGoalArch(props, source.lengthM);
+    if (source.id === "training") {
+      const { STOP_ZONE, GATES, GATE_HALF_WIDTH } = CONFIG.TRAINING;
+      if (STOP_ZONE.startM >= z && STOP_ZONE.startM < end) addStopZone(props, STOP_ZONE);
+      addGates(props, GATES.filter((g) => g.z >= z && g.z < end), GATE_HALF_WIDTH);
+    }
+    target.chunks.push({ z0: z, z1: end, terrain: createMesh(buildTerrainChunk(source.holes, z, end)), props: createMesh(props.data) });
+    target.builtTo = end;
+  }
+
+  /** Endless course: build ahead a little each frame and free what is far behind. */
+  function streamWorld(z) {
+    if (!world.source.endless) return;
+    for (let i = 0; i < R.CHUNKS_PER_FRAME && world.builtTo < z + R.VIEW_DISTANCE_M + R.CHUNK_M; i++) addChunk(world);
+    while (world.chunks.length && world.chunks[0].z1 < z - R.MIRROR_VIEW_M - 10) {
+      const old = world.chunks.shift();
+      deleteMesh(old.terrain);
+      deleteMesh(old.props);
+      for (const [store, live] of [[world.bridges, state.bridges], [world.patches, state.hazards]]) {
+        for (const [id, mesh] of store) {
+          if (live.some((item) => item.id === id)) continue;
+          deleteMesh(mesh);
+          store.delete(id);
+        }
+      }
+    }
+  }
+
+  /** Mesh for one bridge or ground patch, built the first time it is seen. */
+  function lazyMesh(store, item, build) {
+    if (!store.has(item.id)) store.set(item.id, createMesh(build(item)));
+    return store.get(item.id);
   }
 
   /* ---- per-frame drawing */
@@ -1781,6 +2039,7 @@ function createRenderer3D(canvas) {
   const precipShift = { rain: [0, 0, 0], snow: [0, 0, 0] };
   let lastTime = 0;
   let wiperPhase = 0;
+  let sandShift = 0;
   let frameCount = 0;
 
   function cameraFor(jeep) {
@@ -1789,10 +2048,12 @@ function createRenderer3D(canvas) {
     const sp = Math.sin(jeep.pitch);
     const cr = Math.cos(jeep.roll);
     const sr = Math.sin(jeep.roll);
-    const fwd = [0, sp, cp];
-    const up0 = [0, cp, -sp];
-    const right = V3.sub([cr, 0, 0], V3.scale(up0, sr));
-    const up = V3.add(V3.scale(up0, cr), [sr, 0, 0]);
+    const heading = [Math.sin(jeep.yaw), 0, Math.cos(jeep.yaw)];
+    const across = [heading[2], 0, -heading[0]];
+    const fwd = V3.add(V3.scale(heading, cp), [0, sp, 0]);
+    const up0 = V3.sub([0, cp, 0], V3.scale(heading, sp));
+    const right = V3.sub(V3.scale(across, cr), V3.scale(up0, sr));
+    const up = V3.add(V3.scale(up0, cr), V3.scale(across, sr));
     const yaw = state.gaze.yawDeg * deg;
     const tilt = state.gaze.pitchDeg * deg;
     // Gaze turns the head inside the cabin
@@ -1802,7 +2063,7 @@ function createRenderer3D(canvas) {
     const headUp = V3.sub([0, Math.cos(tilt), 0], V3.scale(level, Math.sin(tilt)));
     const toWorld = (v) => V3.add(V3.add(V3.scale(right, v[0]), V3.scale(up, v[1])), V3.scale(fwd, v[2]));
     return {
-      pos: [-R.DRIVER_OFFSET_M, jeep.y + R.CAMERA_HEIGHT_M + jeep.suspensionOffset * 0.45, jeep.z],
+      pos: [jeep.x - across[0] * R.DRIVER_OFFSET_M, jeep.y + R.CAMERA_HEIGHT_M + jeep.suspensionOffset * 0.45 - (jeep.stuck ? 0.22 : 0), jeep.z - across[2] * R.DRIVER_OFFSET_M],
       chassis: { right, up, fwd },
       head: { right: headRight, up: headUp, fwd: headFwd },
       right: toWorld(headRight), up: toWorld(headUp), fwd: toWorld(headFwd),
@@ -1816,15 +2077,35 @@ function createRenderer3D(canvas) {
       if (can.collected || can.z < chunks[0].z0 || can.z > chunks[chunks.length - 1].z1) continue;
       const a = elapsed * 1.5 + can.id;
       const y = can.y + 0.1 + Math.sin(elapsed * 3.5 + can.id) * 0.16;
-      setUniforms(prog, { uModel: basisMatrix([Math.cos(a), 0, Math.sin(a)], [0, 1, 0], [-Math.sin(a), 0, Math.cos(a)], [0, y, can.z]) });
-      draw(meshes.canister);
+      setUniforms(prog, { uModel: basisMatrix([Math.cos(a), 0, Math.sin(a)], [0, 1, 0], [-Math.sin(a), 0, Math.cos(a)], [can.x, y, can.z]) });
+      draw(can.kind === "repair" ? meshes.repair : meshes.canister);
+    }
+    setUniforms(prog, { uModel: IDENTITY });
+    const nearest = chunks[0].z0;
+    const farthest = Math.min(chunks[chunks.length - 1].z1, state.jeep.z + CONFIG.HAZARDS.REVEAL_M);
+    const solids = [];
+    for (const h of state.hazards) {
+      if (!h.shown || h.hit || h.z < nearest || h.z > farthest) continue;
+      if (HAZARD_KINDS[h.kind].solid) solids.push(h);
+      else draw(lazyMesh(world.patches, h, buildPatch));
+    }
+    for (const h of solids) {
+      const radius = h.kind === "log" ? 0.32 : h.kind === "roller" ? 0.9 : 0.5;
+      const a = h.kind === "roller" ? h.x / 0.9 : h.kind === "log" ? 0 : h.z;
+      const at = [h.x, terrainHeight(h.x, h.z) + radius, h.z];
+      // Rolling boulders turn about the road axis, resting ones just vary in heading
+      const model = h.kind === "roller"
+        ? basisMatrix([Math.cos(a), -Math.sin(a), 0], [Math.sin(a), Math.cos(a), 0], [0, 0, 1], at)
+        : basisMatrix([Math.cos(a), 0, Math.sin(a)], [0, 1, 0], [-Math.sin(a), 0, Math.cos(a)], at);
+      setUniforms(prog, { uModel: model });
+      draw(h.kind === "log" ? meshes.log : h.kind === "roller" ? meshes.roller : meshes.rocks[getBiomeAt(h.z).id]);
     }
     setUniforms(prog, { uModel: IDENTITY });
     for (const bridge of state.bridges) {
       if (bridge.collapseAnim >= 1 || bridge.endM < chunks[0].z0 || bridge.startM > chunks[chunks.length - 1].z1) continue;
       const sway = Math.sin(bridge.swayPhase) * 0.22 * Math.min(1, bridge.sag);
       setUniforms(prog, { uBridge: [bridge.startM, bridge.endM, bridge.sag, sway], uBridgeDrop: bridge.collapseAnim ** 2 * 26 });
-      draw(world.bridges.get(bridge.id));
+      draw(lazyMesh(world.bridges, bridge, buildBridge));
     }
     setUniforms(prog, NO_BRIDGE);
   }
@@ -1876,7 +2157,7 @@ function createRenderer3D(canvas) {
     for (const p of state.particles) {
       const rgb = linearColor(p.color.match(/\d+/g).slice(0, 3).map(Number));
       const life = Math.max(0, p.life / p.maxLife);
-      put(p.x * 1.15, p.y, p.z, p.size * (0.05 + (1 - life) * 0.1), rgb.map((v, i) => v * light[i]), life * 0.8);
+      put(p.x, p.y, p.z, p.size * (0.05 + (1 - life) * 0.1), rgb.map((v, i) => v * light[i]), life * 0.8);
     }
     if (!n) return;
     use(programs.sprite, frameUniforms, { uLight: WHITE });
@@ -1906,8 +2187,7 @@ function createRenderer3D(canvas) {
     const prog = programs.object;
     use(prog, base);
     draw(meshes.exterior);
-    setUniforms(prog, { uTint: V3.scale(fogColor, 1.2), uWet: 0 });
-    draw(meshes.mirrors);
+    setUniforms(prog, { uWet: 0 });
 
     // Cabin: shaded by the roof, with a warm glow from the gauges after dark
     const cabin = 0.16 * env.night;
@@ -1929,7 +2209,7 @@ function createRenderer3D(canvas) {
 
     // Wheel and hands turn together with road feedback
     const busy = state.mode === "playing" ? shake : 0;
-    const turn = jeep.roll * 2.2 + busy * (Math.sin(elapsed * 2.1) * 0.05 + Math.sin(elapsed * 5.3) * 0.022 + Math.sin(elapsed * 27) * 0.006);
+    const turn = jeep.steer * 0.5 + jeep.roll * 0.8 + busy * (Math.sin(elapsed * 2.1) * 0.05 + Math.sin(elapsed * 5.3) * 0.022 + Math.sin(elapsed * 27) * 0.006);
     const ct = Math.cos(WHEEL.tilt);
     const st = Math.sin(WHEEL.tilt);
     const planeUp = [0, ct, st];
@@ -1950,10 +2230,52 @@ function createRenderer3D(canvas) {
     }
 
     use(programs.screen, { uViewProj: viewProj, uModel: body });
-    for (const panel of panels) {
+    for (const panel of [...panels, ...mirrors]) {
       setUniforms(programs.screen, { uImage: panel.unit });
       draw(panel.mesh);
     }
+  }
+
+  function drawSky(basis, lens, lighting, env, top, headPower) {
+    use(programs.sky, {
+      uRight: basis.right, uUp: basis.up, uFwd: basis.fwd, uNoise: 0,
+      uTop: top, uFogCol: lighting.uFogCol, uSunDir: lighting.uSunDir, uSunCol: lighting.uSunCol, uLens: lens,
+      uSky: [env.cloud, env.night, env.mist, state.elapsedTime], uHeadPower: headPower, uHeadDir: lighting.uHeadDir,
+    });
+    gl.bindVertexArray(emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  function drawTerrain(chunks, lighting, viewProj) {
+    use(programs.terrain, lighting, {
+      uViewProj: viewProj, uBiomeEnd: world.source.biome ? [1e5, 2e5, 3e5] : BIOME_LIST.slice(0, 3).map((b) => b.endM),
+      uCycle: world.source.endless ? BLOCK_M * BIOME_LIST.length : 0,
+      uSurface: surfaceColors, uSubsurface: subsurfaceColors,
+    });
+    for (const chunk of chunks) draw(chunk.terrain);
+  }
+
+  /** Road behind the jeep, rendered small into one mirror's texture. */
+  function drawMirror(mirror, cam, lighting, env, top) {
+    const { right, up, fwd } = cam.chassis;
+    const back = V3.norm(V3.add(V3.scale(fwd, -1), V3.scale(right, -mirror.turn)));
+    const basis = { fwd: back, up, right: V3.cross(up, back) };
+    const pos = V3.add(V3.add(cam.pos, V3.scale(fwd, -1.6)), V3.scale(up, 0.15));
+    const fx = mirror.zoom;
+    const fy = (fx * mirror.size[0]) / mirror.size[1];
+    const viewProj = multiplyMatrix(projectionMatrix(fx, fy, 0, 0.3, 400), viewMatrix(basis.right, basis.up, basis.fwd, pos));
+    // Dim tail lamps instead of headlights
+    const behind = { ...lighting, uCam: pos, uHead: [...pos, lighting.uHead[3] * 0.25], uHeadDir: back };
+    const chunks = world.chunks.filter((c) => c.z0 < state.jeep.z + 4 && c.z1 > state.jeep.z - R.MIRROR_VIEW_M);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, mirror.target);
+    gl.viewport(0, 0, mirror.width, mirror.height);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    if (chunks.length) {
+      drawTerrain(chunks, behind, viewProj);
+      use(programs.object, behind, { uViewProj: viewProj });
+      drawObjects(programs.object, chunks, state.elapsedTime);
+    }
+    drawSky(basis, [fx, fy, 0], behind, env, top, 0);
   }
 
   function render(env) {
@@ -1962,6 +2284,7 @@ function createRenderer3D(canvas) {
     const elapsed = state.elapsedTime;
     const dt = Math.max(0, Math.min(0.1, elapsed - lastTime));
     lastTime = elapsed;
+    streamWorld(jeep.z);
     const cam = cameraFor(jeep);
 
     const aspect = width / height;
@@ -2005,6 +2328,8 @@ function createRenderer3D(canvas) {
       if (near.length) drawObjects(programs.depth, near, elapsed);
     }
 
+    drawMirror(mirrors[frameCount % mirrors.length], cam, lighting, env, top); // one mirror per frame
+
     gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget);
     gl.viewport(0, 0, width, height);
     gl.clear(gl.DEPTH_BUFFER_BIT);
@@ -2014,21 +2339,13 @@ function createRenderer3D(canvas) {
       uHead: lighting.uHead, uHeadDir: lampDir,
     };
     if (chunks.length) {
-      use(programs.terrain, lighting, {
-        uViewProj: viewProj, uBiomeEnd: world.biomeEnd, uSurface: surfaceColors, uSubsurface: subsurfaceColors,
-      });
-      for (const chunk of chunks) draw(chunk.terrain);
+      drawTerrain(chunks, lighting, viewProj);
       use(programs.object, lighting, { uViewProj: viewProj });
       drawObjects(programs.object, chunks, elapsed);
     }
 
     // Sky last, only where nothing was drawn
-    use(programs.sky, frameUniforms, {
-      uTop: top, uFogCol: fogColor, uSunDir: sunDir, uSunCol: sunColor, uLens: lens,
-      uSky: [env.cloud, env.night, env.mist, elapsed], uHeadPower: headPower,
-    });
-    gl.bindVertexArray(emptyVao);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    drawSky(cam, lens, lighting, env, top, headPower);
 
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -2050,6 +2367,12 @@ function createRenderer3D(canvas) {
     drawPrecip(R.SNOW_FLAKES * env.snow, snowBox, precipShift.snow, [0.9, -1.9, -jeep.speed], [0.022, 0.006, 0.5], [0.97, 0.98, 1, 0.85], frameUniforms);
     const rush = Math.max(0, Math.abs(jeep.speed) / CONFIG.MAX_FORWARD_SPEED - 0.35);
     drawPrecip(R.WIND_MOTES * rush, rainBox, [0, 0, 0], [0, 0, -jeep.speed], [0.01, 0.06, 0], [...glowUp, 0.3 * rush], frameUniforms);
+    const wind = getWind();
+    sandShift += wind * 5 * dt;
+    if (Math.abs(wind) > 0.2) {
+      // Sand streaming across the road during a gust
+      drawPrecip(R.RAIN_DROPS * 0.5, rainBox, [sandShift, 0, 0], [wind * 5, 0, -jeep.speed], [0.016, 0.035, 0], [0.93, 0.78, 0.5, Math.min(0.6, Math.abs(wind) * 0.2)], frameUniforms);
+    }
     gl.depthMask(true);
     gl.disable(gl.BLEND);
 
@@ -2070,7 +2393,7 @@ function createRenderer3D(canvas) {
     use(programs.glass, {
       uScene: 2, uRight: cam.head.right, uUp: cam.head.up, uFwd: cam.head.fwd, uLens: lens,
       uGlass: [env.rain, elapsed, Math.min(1, Math.abs(jeep.speed) / CONFIG.MAX_FORWARD_SPEED), aspect],
-      uWiper: [wiperPhase, R.WIPER_RATE],
+      uWiper: [wiperPhase, R.WIPER_RATE], uHurt: [1 - state.health / CONFIG.HEALTH.MAX, state.hitFlash], uNoise: 0,
     });
     gl.bindVertexArray(emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);

@@ -5,21 +5,26 @@
 
 /**
  * check() returns "pass", a failure message, or null while the lesson is still in progress.
- * autopilot() returns "forward", "backward", or null, and drives the demonstration.
+ * autopilot() returns { drive, steer } and drives the demonstration.
+ * text is shown to everyone; body replaces it for players steering with the webcam.
  */
+const go = (steer = 0) => ({ drive: "forward", steer });
+const back = () => ({ drive: "backward", steer: 0 });
+const gapNumber = (i) => CONFIG.TRAINING.GAPS[i];
+
 const LESSONS = [
   {
     title: "Accelerate",
-    text: "Hold → (or D) to drive. Get up to 80 km/h.",
+    text: "Hold ↑ (or W) to drive. Get up to 80 km/h.",
     keys: ["forward"],
     startZ: 0,
     check: (jeep) => (jeep.speed >= CONFIG.TRAINING.TARGET_SPEED ? "pass" : null),
     progress: (jeep) => jeep.speed / CONFIG.TRAINING.TARGET_SPEED,
-    autopilot: () => "forward",
+    autopilot: () => go(),
   },
   {
     title: "Brake to a stop",
-    text: "Drive to the green box, then hold ← (or A) to brake. Stop inside the box.",
+    text: "Drive to the green box, then hold ↓ (or S) to brake. Stop inside the box.",
     keys: ["forward", "backward"],
     startZ: 60,
     check: (jeep) => {
@@ -31,63 +36,94 @@ const LESSONS = [
     autopilot: (jeep) => {
       const { STOP_ZONE, AUTOPILOT_BRAKE } = CONFIG.TRAINING;
       const left = (STOP_ZONE.startM + STOP_ZONE.endM) / 2 - jeep.z;
-      return (jeep.speed * jeep.speed) / (2 * AUTOPILOT_BRAKE) >= left ? "backward" : "forward";
+      return (jeep.speed * jeep.speed) / (2 * AUTOPILOT_BRAKE) >= left ? back() : go();
     },
   },
   {
     title: "Reverse",
-    text: "When you are stopped, ← (or A) reverses. Back up 6 metres.",
+    text: "When you are stopped, ↓ (or S) reverses. Back up 6 metres.",
     keys: ["backward"],
     startZ: 122,
     check: (jeep) => {
-      if (jeep.z > 140) return "Wrong way. Hold ← to reverse.";
+      if (jeep.z > 145) return "Wrong way. Back up instead.";
       return 122 - jeep.z >= CONFIG.TRAINING.REVERSE_DISTANCE_M ? "pass" : null;
     },
     progress: (jeep) => (122 - jeep.z) / CONFIG.TRAINING.REVERSE_DISTANCE_M,
-    autopilot: () => "backward",
+    autopilot: () => back(),
+  },
+  {
+    title: "Steer",
+    text: "Use ← and → (or A and D) to steer. Drive through both blue gates. Let go of ↑ if you need more time.",
+    body: "Hold ↑ to drive and lean left or right to steer. Drive through both blue gates. Let go of ↑ if you need more time.",
+    keys: ["forward", "left", "right"],
+    startZ: 130,
+    check: (jeep) => {
+      const { GATES, GATE_HALF_WIDTH } = CONFIG.TRAINING;
+      const crossed = GATES.filter((g) => jeep.z >= g.z && state.training.lastZ < g.z);
+      state.training.lastZ = jeep.z;
+      if (crossed.some((g) => Math.abs(jeep.x - g.x) > GATE_HALF_WIDTH)) return "You missed a gate. Steer toward the blue posts.";
+      return jeep.z > GATES[GATES.length - 1].z + 2 ? "pass" : null;
+    },
+    progress: (jeep) => (jeep.z - 130) / 87,
+    autopilot: (jeep) => {
+      const gate = CONFIG.TRAINING.GATES.find((g) => g.z > jeep.z - 1) || { x: 0 };
+      const steer = Math.max(-1, Math.min(1, (gate.x - jeep.x) * 0.6));
+      return { drive: jeep.speed < 15 ? "forward" : null, steer };
+    },
   },
   {
     title: "Refuel",
     text: "Driving burns fuel, and an empty tank ends the run. Drive through the red can to refill.",
     keys: ["forward"],
-    startZ: 118,
+    startZ: 222,
     fuel: () => CONFIG.TRAINING.LOW_FUEL_START,
-    check: () => (state.canistersCollected > 0 ? "pass" : null),
-    progress: (jeep) => (jeep.z - 118) / (CONFIG.TRAINING.CANISTERS_M[0] - 118),
-    autopilot: () => "forward",
+    check: (jeep) => {
+      if (state.canistersCollected > 0) return "pass";
+      return jeep.z > CONFIG.TRAINING.CANISTERS_M[0] + 8 ? "You missed the can. Drive straight through it." : null;
+    },
+    progress: (jeep) => (jeep.z - 222) / (CONFIG.TRAINING.CANISTERS_M[0] - 222),
+    autopilot: () => go(),
   },
   {
     title: "Jump a gap",
-    text: "Red and white stripes mark a gap. Hold → and hit the ramp at 80 km/h or more.",
+    text: "Red and white stripes mark a gap. Hold ↑ and hit the ramp at 80 km/h or more.",
     keys: ["forward"],
-    startZ: 185,
-    check: (jeep) => (jeep.grounded && jeep.z > CONFIG.TRAINING.GAPS[0].endM + 2 ? "pass" : null),
-    progress: (jeep) => (jeep.z - 185) / (CONFIG.TRAINING.GAPS[0].endM - 185),
-    autopilot: () => "forward",
+    startZ: 264,
+    check: (jeep) => (jeep.grounded && jeep.z > gapNumber(0).endM + 2 ? "pass" : null),
+    progress: (jeep) => (jeep.z - 264) / (gapNumber(0).endM - 264),
+    autopilot: () => go(),
   },
   {
     title: "Level out in the air",
-    text: "Jump again. Once your wheels leave the ground, hold ← (or A) to bring the nose down, then land.",
+    text: "Holding ↑ in the air lifts the nose, and too far flips you over. Jump again, then hold ↓ in the air to bring the nose down.",
     keys: ["forward", "backward"],
-    startZ: 282,
+    startZ: 352,
     check: (jeep) => {
-      const gap = CONFIG.TRAINING.GAPS[1];
-      if (!jeep.grounded || jeep.z <= gap.endM + 1) return null;
+      if (!jeep.grounded || jeep.z <= gapNumber(1).endM + 1) return null;
       return state.training.airTilt >= CONFIG.TRAINING.MIN_AIR_TILT_SEC
         ? "pass"
-        : "You landed without tilting. Hold ← while in the air.";
+        : "You landed without tilting. Brake while you are in the air.";
     },
-    progress: (jeep) => (jeep.z - 282) / (CONFIG.TRAINING.GAPS[1].endM - 282),
-    autopilot: (jeep) => (jeep.grounded ? "forward" : "backward"),
+    progress: (jeep) => (jeep.z - 352) / (gapNumber(1).endM - 352),
+    autopilot: (jeep) => (jeep.grounded ? go() : back()),
   },
   {
     title: "Cross a loose bridge",
-    text: "Orange stripes mark a loose bridge. It drags you down and snaps if you crawl. Keep holding → to the finish arch.",
+    text: "Orange stripes mark a loose bridge. It drags you down and snaps if you crawl. Keep holding ↑ until you are across.",
     keys: ["forward"],
-    startZ: 385,
+    startZ: 455,
+    check: (jeep) => (jeep.z >= CONFIG.TRAINING.BRIDGES[0].endM + 3 ? "pass" : null),
+    progress: (jeep) => (jeep.z - 455) / (CONFIG.TRAINING.BRIDGES[0].endM - 455),
+    autopilot: () => go(),
+  },
+  {
+    title: "Get out of the mud",
+    text: "Bogs trap slow jeeps. When you are stuck, tap ↑ and ↓ in turn to rock yourself free, then drive to the arch.",
+    keys: ["forward", "backward"],
+    startZ: 535,
     check: (jeep) => (jeep.z >= CONFIG.TRAINING.LENGTH_M - 1 ? "pass" : null),
-    progress: (jeep) => (jeep.z - 385) / (CONFIG.TRAINING.LENGTH_M - 385),
-    autopilot: () => "forward",
+    progress: (jeep) => (jeep.stuck ? 0.4 + jeep.stuck.progress * 0.3 : (jeep.z - 535) / (CONFIG.TRAINING.LENGTH_M - 535)),
+    autopilot: (jeep) => (jeep.stuck && Math.floor(state.training.timer * 4) % 2 ? back() : go()),
   },
 ];
 
@@ -95,6 +131,7 @@ const FAIL_HINTS = {
   "Fell Into a Gap": "You fell into the gap. Build more speed before the ramp.",
   "Bridge Collapsed": "The bridge snapped. Don't slow down on it.",
   "Jeep Flipped": "The jeep flipped. Tilt less in the air.",
+  "Jeep Wrecked": "The jeep is wrecked. Take it gentler.",
   "Out of Fuel": "You ran out of fuel. Head straight for the red can.",
 };
 
@@ -147,12 +184,18 @@ function startTest() {
  */
 function beginLesson(index, phase) {
   const lesson = LESSONS[index];
-  Object.assign(state.training, { index, phase, timer: 0, airTilt: 0, message: "" });
+  Object.assign(state.training, { index, phase, timer: 0, airTilt: 0, message: "", lastZ: lesson.startZ });
   resetDrive(lesson.startZ, lesson.fuel ? lesson.fuel() : CONFIG.INITIAL_FUEL_PERCENT);
   if (phase === "demo") {
     state.keys.forward = false;
     state.keys.backward = false;
+    state.steerInput = 0;
   }
+}
+
+/** True while the autopilot, not the player, is driving. */
+function isDemoDriving() {
+  return !!state.training && state.mode === "playing" && state.training.phase === "demo";
 }
 
 function failLesson(reason) {
@@ -194,8 +237,9 @@ function stepTraining(dt) {
 
   if (training.phase === "demo") {
     const action = training.timer < DEMO_LEAD_SEC ? null : lesson.autopilot(state.jeep);
-    state.keys.forward = action === "forward";
-    state.keys.backward = action === "backward";
+    state.keys.forward = !!action && action.drive === "forward";
+    state.keys.backward = !!action && action.drive === "backward";
+    state.steerInput = action ? action.steer : 0;
   }
   updateSimulation(dt);
   if (training.phase !== "demo" && training.phase !== "try") return; // the step ended the try
@@ -250,7 +294,8 @@ function updateLessonCard() {
   setText(dom.lessonPhase, PHASE_LABELS[phase]);
   dom.lessonCard.dataset.phase = phase;
   setText(dom.lessonTitle, lesson.title);
-  setText(dom.lessonText, lesson.text);
+  const usingBody = state.gaze.enabled && state.gaze.purpose === "body";
+  setText(dom.lessonText, (usingBody && lesson.body) || lesson.text);
   setText(dom.lessonFoot, watching ? "Space: skip the demo" : "Space: start this lesson again");
 
   const done = phase === "pass" || phase === "demoDone";
@@ -260,6 +305,10 @@ function updateLessonCard() {
   for (const [el, key] of [[dom.keyForward, "forward"], [dom.keyBackward, "backward"]]) {
     el.classList.toggle("key-used", lesson.keys.includes(key));
     el.classList.toggle("key-down", state.keys[key]);
+  }
+  for (const [el, key, side] of [[dom.keyLeft, "left", -1], [dom.keyRight, "right", 1]]) {
+    el.classList.toggle("key-used", lesson.keys.includes(key));
+    el.classList.toggle("key-down", state.steerInput * side > 0.15);
   }
   [...dom.lessonPips.children].forEach((pip, i) => {
     pip.className = i < index || (i === index && phase === "pass") ? "pip-done" : i === index ? "pip-now" : "";

@@ -19,7 +19,7 @@ const CONFIG = {
   REVERSE_ACCEL: 13,
   SLOPE_GRAVITY_FACTOR: 0.62,
   AIR_PITCH_FORWARD: 2.35,        // brake in the air: nose down
-  AIR_PITCH_BACK: 1.4,            // throttle in the air: slight nose up
+  AIR_PITCH_BACK: 2.6,            // throttle in the air: nose up, and over if held too long
   GROUND_PITCH_SPRING: 14,
   GROUND_PITCH_DAMPING: 7.5,
   FLIP_ANGLE_DEG: 150,
@@ -178,6 +178,97 @@ const CONFIG = {
     PHYSICS_STEP: 1 / 120,
   },
 
+  STEERING: {
+    INPUT_RATE: 5,                // how fast the wheel follows the keys
+    MAX_YAW_SLOW: 0.5,            // heading at full lock, crawling
+    MAX_YAW_FAST: 0.22,           // heading at full lock, top speed
+    YAW_RESPONSE: 5,
+    TIRE_GRIP: 13,
+    ICE_GRIP: 0.9,
+    ROAD_EDGE_M: 4.6,
+    OFFROAD_DRAG: 0.8,
+    BANK_X: 6.4,                  // the roadside bank stops the jeep here
+    RAIL_X: 3.9,                  // bridge ropes and gap posts
+    FUNNEL_M: 16,
+    CORNER_ROLL: 0.085,
+  },
+
+  HEALTH: {
+    MAX: 100,
+    HARD_LANDING_VY: 11,          // softer landings do no damage
+    LANDING_DAMAGE: 1.7,
+    MAX_LANDING_DAMAGE: 24,
+    BANK_DAMAGE: 1.5,
+    BANK_COOLDOWN_SEC: 0.7,
+    CLIFF_DAMAGE: 35,
+    REPAIR: 30,
+    LIMP_BELOW: 35,
+    LIMP_SPEED: 0.72,
+    SMOKE_BELOW: 40,
+  },
+
+  STUCK: {
+    SPEED: 3.2,
+    PER_ROCK: 0.22,
+    DECAY: 0.1,
+    LOW_GEAR_BONUS: 1.5,
+    EXIT_SPEED: 8,
+  },
+
+  HAZARDS: {
+    FIRST_M: 45,
+    MIN_SPACING_M: 9,
+    EXTRA_SPACING_M: 10,
+    TIERS: 4,
+    REVEAL_M: 230,
+    ROLLER_START_X: 8.5,
+    ROLLER_TRIGGER_M: 62,
+    ROLLER_SPEED: 2.8,
+    ROLLER_SPEED_PER_LEVEL: 0.3,
+    JEEP_HALF_WIDTH: 0.85,
+    JEEP_HALF_LENGTH: 1.6,
+    CLEAR_HEIGHT_M: 1.1,
+    WARN_M: 60,
+  },
+
+  LEVELS: { SECONDS_PER_LEVEL: 12, FUEL_PER_LEVEL: 0.06, MAX_FUEL_MULT: 1.6 },
+
+  WIND: { PERIOD_SEC: 5.5, GUST_SEC: 2.2, SPEED: 1.8, SPEED_PER_LEVEL: 0.45, MAX_SPEED: 4 },
+
+  GEARS: {
+    TOP: [9, 15, 22, 29, 34],     // top speed of each gear, m/s
+    LUG_BELOW: 0.35,              // too high a gear: the engine struggles
+    LUG_PULL: 0.2,
+    POWER_FROM: 0.6,              // well-timed manual shifts beat the automatic
+    POWER_PULL: 1.15,
+    OVERREV_DECEL: 9,
+  },
+
+  // Throwing the jeep too far back tips it over
+  BACKFLIP: {
+    LEAN_DEG: 52,                 // landing or climbing with the nose this far above the slope
+    REVERSE_SPEED: 9,             // hitting drive while rolling back this fast
+    WARN_SPEED: 6.5,
+    COAST_DECEL: 9,
+    CRASH_SEC: 1.2,
+    CRASH_SPIN: 4.2,
+  },
+
+  BODY: {
+    BOX: { x: 20, y: 8, w: 24, h: 26 }, // head position in the tracking frame
+    FULL_LEAN: 0.2,               // fraction of the picture for full steering
+    DEADZONE: 0.16,
+    SMOOTHING: 0.3,
+    MIN_SCORE: 0.62,
+    MIN_CONTRAST: 8,
+    LOST_SEC: 0.4,
+    VIEW_TURN: 0.2,
+  },
+
+  REPAIR_POSITIONS_M: [275, 530, 740, 925],
+  SETTINGS_KEY: "terrainRun.settings",
+  BEST_KEY: "terrainRun.bestEndlessM",
+
   // WebGL2 renderer (renderer3d.js)
   RENDER3D: {
     VIEW_DISTANCE_M: 420,
@@ -202,6 +293,8 @@ const CONFIG = {
     HEADLIGHT_POWER: 5.5,
     WIPER_RATE: 4.6,
     DASH_REDRAW_FRAMES: 2,
+    MIRROR_VIEW_M: 170,
+    CHUNKS_PER_FRAME: 1,
   },
 
   // Time of day and weather, blended between these course positions
@@ -219,14 +312,17 @@ const CONFIG = {
 
   // Driving test: every lesson is demonstrated, then must be passed by the player
   TRAINING: {
-    LENGTH_M: 480,
+    LENGTH_M: 610,
     GAPS: [
-      { startM: 250, endM: 259 },
-      { startM: 345, endM: 355 },
+      { startM: 320, endM: 329 },
+      { startM: 415, endM: 425 },
     ],
-    BRIDGES: [{ id: "t1", startM: 425, endM: 451 }],
-    CANISTERS_M: [165],
+    BRIDGES: [{ id: "t1", startM: 495, endM: 521 }],
+    CANISTERS_M: [250],
     STOP_ZONE: { startM: 110, endM: 130 },
+    GATES: [{ z: 170, x: -2.2 }, { z: 215, x: 2.2 }],
+    GATE_HALF_WIDTH: 1.9,
+    BOG_Z: 566,
     TARGET_SPEED: 22.3,
     STOPPED_SPEED: 0.6,
     REVERSE_DISTANCE_M: 6,
@@ -236,12 +332,29 @@ const CONFIG = {
     RESULT_SEC: 1.2,
     FAIL_SEC: 2.2,
     AUTOPILOT_BRAKE: 25,
-    STORAGE_KEY: "terrainRun.trainingPassed",
+    STORAGE_KEY: "terrainRun.trainingPassed.v2",
   },
 };
 
-const FORWARD_KEYS = ["ArrowRight", "KeyD", "ArrowUp", "KeyW"];
-const BACKWARD_KEYS = ["ArrowLeft", "KeyA", "ArrowDown", "KeyS"];
+CONFIG.ENDLESS = {
+  MAX_GAP_M: 12,
+  FUEL_SPACING_M: 72,
+  MAX_FUEL_SPACING_M: 92,
+  BUILD_AHEAD_M: 800,
+  KEEP_BEHIND_M: 240,
+  // The same day as the real run, then dawn, then around again
+  ENVIRONMENT: [
+    ...CONFIG.ENVIRONMENT.slice(0, -1),
+    { ...CONFIG.ENVIRONMENT[CONFIG.ENVIRONMENT.length - 1], z: 925 },
+    { ...CONFIG.ENVIRONMENT[0], z: 1000 },
+  ],
+};
+
+const FORWARD_KEYS = ["ArrowUp", "KeyW"];
+const BACKWARD_KEYS = ["ArrowDown", "KeyS"];
+const LEFT_KEYS = ["ArrowLeft", "KeyA"];
+const RIGHT_KEYS = ["ArrowRight", "KeyD"];
+const DRIVE_KEYS = [...FORWARD_KEYS, ...BACKWARD_KEYS, ...LEFT_KEYS, ...RIGHT_KEYS];
 const heldKeys = new Set();
 
 const BIOME_LIST = [
@@ -252,28 +365,23 @@ const BIOME_LIST = [
 ];
 
 const state = {
-  mode: "start", // "start" | "playing" | "gameover" | "victory" | "testpassed"
+  mode: "start", // "start" | "playing" | "paused" | "gameover" | "victory" | "testpassed"
   training: null, // driving-test progress, or null during a real run
   endReason: "",
   fuel: CONFIG.INITIAL_FUEL_PERCENT,
   score: 0,
   canistersCollected: 0,
   elapsedTime: 0,
-  jeep: {
-    z: 0,
-    prevZ: 0,
-    y: 0,
-    speed: 0,
-    vy: 0,
-    pitch: 0,
-    pitchVel: 0,
-    roll: 0,
-    grounded: true,
-    suspensionOffset: 0,
-    suspensionVel: 0,
-    maxZ: 0,
-    onBridgeId: null,
-  },
+  settings: { game: "run", control: "keys", gears: "auto" },
+  health: CONFIG.HEALTH.MAX,
+  hitFlash: 0,
+  level: 1,
+  runTime: 0,
+  crash: null, // rollover animation shown before the end screen
+  body: { steer: 0, seen: false },
+  steerInput: 0,
+  jeep: { x: 0, z: 0, y: 0, speed: 0, pitch: 0, roll: 0, yaw: 0, steer: 0, suspensionOffset: 0, gear: 1 },
+  hazards: [],
   bridges: [],
   canisters: [],
   particles: [],
@@ -281,6 +389,7 @@ const state = {
   floatingText: null,
   gaze: {
     enabled: false,
+    purpose: "look", // "look": the view follows the eyes, "body": leaning drives the jeep
     stream: null,
     video: null,
     trackCanvas: null,
@@ -324,6 +433,11 @@ const dom = {
   enableCameraBtn: document.getElementById("enableCameraBtn"),
   playNoCameraBtn: document.getElementById("playNoCameraBtn"),
   cameraFeedback: document.getElementById("cameraFeedback"),
+  pauseBtn: document.getElementById("pauseBtn"),
+  pauseScreen: document.getElementById("pauseScreen"),
+  resumeBtn: document.getElementById("resumeBtn"),
+  pauseRestartBtn: document.getElementById("pauseRestartBtn"),
+  exitBtn: document.getElementById("exitBtn"),
   hudRestartBtn: document.getElementById("hudRestartBtn"),
   restartBtn: document.getElementById("restartBtn"),
   glCanvas: document.getElementById("glCanvas"),
@@ -345,6 +459,19 @@ const dom = {
   keyForward: document.getElementById("keyForward"),
   keyBackward: document.getElementById("keyBackward"),
   lessonBanner: document.getElementById("lessonBanner"),
+  keyLeft: document.getElementById("keyLeft"),
+  keyRight: document.getElementById("keyRight"),
+  healthValue: document.getElementById("healthValue"),
+  healthFill: document.getElementById("healthFill"),
+  levelValue: document.getElementById("levelValue"),
+  gearValue: document.getElementById("gearValue"),
+  bodyPanel: document.getElementById("bodyPanel"),
+  bodyPreview: document.getElementById("bodyPreview"),
+  bodyStatus: document.getElementById("bodyStatus"),
+  options: document.getElementById("options"),
+  optionNote: document.getElementById("optionNote"),
+  eyeLookNote: document.getElementById("eyeLookNote"),
+  menuBtn: document.getElementById("menuBtn"),
 };
 
 const ctx = dom.canvas.getContext("2d");
@@ -361,6 +488,9 @@ let renderer3d = null; // null falls back to the Canvas 2D renderer
 function getBiomeAt(z) {
   if (track.biome) {
     return track.biome;
+  }
+  if (track.endless) {
+    return BIOME_LIST[endlessBiomeIndex(z)];
   }
   for (const biome of BIOME_LIST) {
     if (z < biome.endM) {
@@ -421,23 +551,26 @@ function getTrainingTerrainY(z) {
 /**
  * Bundle everything that differs between the real course and the driving-test course.
  */
-function createTrack({ id, lengthM, gaps, bridges, canistersM, naturalY, biome, environment }) {
+function createGapProfile(gap, naturalY) {
+  const lipY = (naturalY(gap.startM) + naturalY(gap.endM)) * 0.5 + CONFIG.GAP_RAMP.LIP_RAISE_M;
+  return { ...gap, lipY, landY: lipY - CONFIG.GAP_RAMP.LANDING_DROP_M };
+}
+
+function createTrack({ id, lengthM, gaps, bridges, pickups, hazards, naturalY, biome, environment }) {
   const holes = [
     ...gaps.map((g) => ({ startM: g.startM, endM: g.endM, isBridge: false })),
     ...bridges.map((b) => ({ startM: b.startM, endM: b.endM, isBridge: true })),
-  ];
+  ].sort((a, b) => a.startM - b.startM);
   // Terrain strips are cut on a regular grid plus the exact edges of every hole
   const cuts = new Set(holes.flatMap((hole) => [hole.startM, hole.endM]));
   for (let z = -12; z <= lengthM + CONFIG.RENDER.VIEW_DISTANCE_M + 10; z += CONFIG.RENDER.STEP_M) {
     cuts.add(z);
   }
   return {
-    id, lengthM, gaps, bridges, canistersM, naturalY, biome, environment, holes,
+    id, lengthM, gaps, bridges, hazards, naturalY, biome, environment, holes,
     cuts: [...cuts].sort((a, b) => a - b),
-    gapProfiles: gaps.map((gap) => {
-      const lipY = (naturalY(gap.startM) + naturalY(gap.endM)) * 0.5 + CONFIG.GAP_RAMP.LIP_RAISE_M;
-      return { ...gap, lipY, landY: lipY - CONFIG.GAP_RAMP.LANDING_DROP_M };
-    }),
+    pickups: pickups.map((p) => ({ x: pickupLane(p.z, holes), ...p })),
+    gapProfiles: gaps.map((gap) => createGapProfile(gap, naturalY)),
   };
 }
 
@@ -447,7 +580,11 @@ const TRACKS = {
     lengthM: CONFIG.COURSE_LENGTH_M,
     gaps: CONFIG.GAPS,
     bridges: CONFIG.LOOSE_BRIDGES,
-    canistersM: CONFIG.CANISTER_POSITIONS_M,
+    pickups: [
+      ...CONFIG.CANISTER_POSITIONS_M.map((z) => ({ z, kind: "fuel" })),
+      ...CONFIG.REPAIR_POSITIONS_M.map((z) => ({ z, kind: "repair" })),
+    ],
+    hazards: null, // placed the first time the course is used
     naturalY: getNaturalTerrainY,
     biome: null,
     environment: CONFIG.ENVIRONMENT,
@@ -457,7 +594,8 @@ const TRACKS = {
     lengthM: CONFIG.TRAINING.LENGTH_M,
     gaps: CONFIG.TRAINING.GAPS,
     bridges: CONFIG.TRAINING.BRIDGES,
-    canistersM: CONFIG.TRAINING.CANISTERS_M,
+    pickups: CONFIG.TRAINING.CANISTERS_M.map((z) => ({ z, x: 0, kind: "fuel" })),
+    hazards: [{ id: "bog", kind: "bog", x: 0, z: CONFIG.TRAINING.BOG_Z, halfW: 4.7, halfL: 4.5, tier: 1, always: true, sticky: true }],
     naturalY: getTrainingTerrainY,
     biome: CONFIG.BIOMES.sand,
     environment: [CONFIG.ENVIRONMENT[0]],
@@ -470,6 +608,7 @@ let track = TRACKS.main;
  */
 function getEnvironmentAt(z) {
   const keys = track.environment;
+  if (track.endless) z = ((z % 1000) + 1000) % 1000;
   let i = 0;
   while (i < keys.length - 2 && z > keys[i + 1].z) i++;
   const a = keys[i];
@@ -547,7 +686,7 @@ function getBridgeDeckY(bridge, z) {
  * Sample drivable ground surface height, bridge reference, and local chasm reference at z.
  * Returns { solid: boolean, y: number, bridge: object|null, chasmBaseY: number }.
  */
-function sampleSurface(z) {
+function sampleSurface(z, x = state.jeep.x) {
   const bridge = getBridgeAt(z);
   if (bridge) {
     const baseLineY = getBridgeLineY(bridge, z);
@@ -564,7 +703,7 @@ function sampleSurface(z) {
     return { solid: false, y: lipY - 25, bridge: null, chasmBaseY: lipY };
   }
 
-  const y = getBaseTerrainY(z);
+  const y = terrainHeight(x, z);
   return { solid: true, y, bridge: null, chasmBaseY: y };
 }
 
@@ -611,28 +750,36 @@ function measureHud() {
 }
 
 /**
- * Build fresh bridge and fuel canister arrays for a new run.
+ * Build fresh bridges, pickups, and hazards for a new run.
  */
 function resetWorldObjects() {
-  state.bridges = track.bridges.map((def) => ({
-    id: def.id,
-    startM: def.startM,
-    endM: def.endM,
-    yStart: getBaseTerrainY(def.startM),
-    yEnd: getBaseTerrainY(def.endM),
-    sag: 0,
-    swayPhase: 0,
-    lowSpeedTime: 0,
-    collapsed: false,
-    collapseAnim: 0,
-  }));
+  state.bridges = [];
+  state.canisters = [];
+  state.hazards = [];
+  addWorldObjects(track);
+}
 
-  state.canisters = track.canistersM.map((z, idx) => ({
-    id: idx,
-    z,
-    y: getBaseTerrainY(z) + 0.9,
-    collected: false,
-  }));
+function addWorldObjects({ bridges, pickups, hazards }) {
+  for (const def of bridges) {
+    state.bridges.push({
+      id: def.id,
+      startM: def.startM,
+      endM: def.endM,
+      yStart: getBaseTerrainY(def.startM),
+      yEnd: getBaseTerrainY(def.endM),
+      sag: 0,
+      swayPhase: 0,
+      lowSpeedTime: 0,
+      collapsed: false,
+      collapseAnim: 0,
+    });
+  }
+  for (const def of pickups) {
+    state.canisters.push({ id: Math.round(def.z), z: def.z, x: def.x, kind: def.kind, y: getBaseTerrainY(def.z) + 0.9, collected: false });
+  }
+  for (const def of hazards) {
+    state.hazards.push(createHazard(def));
+  }
 }
 
 /**
@@ -647,8 +794,17 @@ function updateHud() {
   dom.fuelBarFill.classList.toggle("low-fuel", roundedFuel < CONFIG.LOW_FUEL_THRESHOLD);
 
   const meters = Math.max(0, Math.min(track.lengthM, Math.floor(state.jeep.z)));
-  setText(dom.distanceValue, `${meters} m / ${track.lengthM} m`);
-  dom.routeFill.style.width = `${(meters / track.lengthM) * 100}%`;
+  setText(dom.distanceValue, track.endless ? `${meters} m` : `${meters} m / ${track.lengthM} m`);
+  // Endless has no finish, so the bar shows progress through the current terrain
+  const progress = track.endless ? (meters % BLOCK_M) / BLOCK_M : meters / track.lengthM;
+  dom.routeFill.style.width = `${progress * 100}%`;
+  const health = Math.ceil(state.health);
+  setText(dom.healthValue, `${health}%`);
+  dom.healthFill.style.width = `${health}%`;
+  dom.healthFill.parentElement.setAttribute("aria-valuenow", String(health));
+  dom.healthFill.classList.toggle("low-fuel", health < CONFIG.HEALTH.LIMP_BELOW);
+  setText(dom.levelValue, state.training ? "Test" : String(state.level));
+  setText(dom.gearValue, getGearLabel());
   setText(dom.speedValue, `${Math.round(Math.abs(state.jeep.speed) * 3.6)} km/h`);
   setText(dom.weatherValue, getEnvironmentAt(state.jeep.z).label);
   setText(dom.scoreValue, String(Math.floor(state.score)));
@@ -667,7 +823,8 @@ function setText(el, text) {
 function updateEyeLookStatus() {
   const { enabled, calibrated, stream } = state.gaze;
   const label = !enabled ? "Off" : calibrated ? "Active" : "Calibrating…";
-  setText(dom.eyeLookStatus, `Eye Look: ${label}`);
+  setText(dom.eyeLookStatus, `${state.gaze.purpose === "body" ? "Body" : "Eye Look"}: ${label}`);
+  dom.bodyPanel.classList.toggle("hidden", !(enabled && state.gaze.purpose === "body"));
   dom.eyeLookStatus.classList.toggle("status-active", enabled);
   dom.eyeLookStatus.classList.toggle("status-off", !enabled);
   dom.eyeLookStatus.disabled = !stream;
@@ -683,11 +840,14 @@ function updateEyeLookStatus() {
  */
 function setTrack(nextTrack) {
   track = nextTrack;
+  if (!track.hazards) {
+    track.hazards = makeHazards(track, 0, track.lengthM, CONFIG.HAZARDS.FIRST_M);
+  }
   if (renderer3d) {
     renderer3d.setTrack(track);
   }
   dom.routeMarks.textContent = "";
-  for (const hole of track.holes) {
+  for (const hole of track.endless ? [] : track.holes) {
     const mark = document.createElement("span");
     mark.className = hole.isBridge ? "route-mark route-mark-bridge" : "route-mark";
     mark.style.left = `${(hole.startM / track.lengthM) * 100}%`;
@@ -698,6 +858,14 @@ function setTrack(nextTrack) {
 
 function createJeep(z) {
   return {
+    x: 0,
+    vx: 0,
+    yaw: 0,
+    steer: 0,
+    gear: 1,
+    bankCooldown: 0,
+    stuck: null,
+    tippingBack: false,
     z,
     prevZ: z,
     y: getBaseTerrainY(z),
@@ -726,6 +894,11 @@ function resetDrive(startZ, fuel) {
   state.particles = [];
   state.windStreaks = [];
   state.floatingText = null;
+  state.health = CONFIG.HEALTH.MAX;
+  state.hitFlash = 0;
+  state.level = 1;
+  state.runTime = 0;
+  state.crash = null;
   syncDriveKeys();
   resetWorldObjects();
   state.jeep = createJeep(startZ);
@@ -753,7 +926,13 @@ function showDrivingUi() {
  */
 function startRun() {
   state.training = null;
-  setTrack(TRACKS.main);
+  if (state.settings.game === "endless") {
+    track = createEndlessTrack(Math.floor(Math.random() * 1000));
+    extendEndless(CONFIG.ENDLESS.BUILD_AHEAD_M);
+    setTrack(track);
+  } else {
+    setTrack(TRACKS.main);
+  }
   resetDrive(0, CONFIG.INITIAL_FUEL_PERCENT);
   showDrivingUi();
 }
@@ -767,6 +946,30 @@ function startGame() {
   } else {
     startTest();
   }
+}
+
+/**
+ * Freeze the run or the driving test and show the pause menu.
+ */
+function pauseGame() {
+  if (state.mode !== "playing") return;
+  state.mode = "paused";
+  dom.hud.inert = true; // keep keyboard focus inside the menu
+  setText(dom.pauseRestartBtn, state.training ? "Restart Lesson" : "Restart Run");
+  dom.pauseScreen.classList.remove("hidden");
+  dom.resumeBtn.focus();
+}
+
+function closePauseMenu() {
+  dom.hud.inert = false;
+  dom.pauseScreen.classList.add("hidden");
+  if (document.activeElement) document.activeElement.blur();
+}
+
+function resumeGame() {
+  if (state.mode !== "paused") return;
+  closePauseMenu();
+  state.mode = "playing";
 }
 
 /**
@@ -811,8 +1014,17 @@ function finishRun(won, reason) {
     rows.push(["Goal Flag Bonus", `+${goalBonus}`]);
     rows.push(["Remaining Fuel Bonus", `${Math.round(state.fuel)}% × ${CONFIG.SCORE_FUEL_BONUS_MULT} (+${fuelBonus})`]);
   }
+  rows.push(["Time", `${state.runTime.toFixed(1)} s (level ${state.level})`]);
   rows.push(["Final Score", `${state.score}`]);
-  showEndScreen(rows, "Restart (Space)");
+  if (track.endless) {
+    const best = saveBestDistance(Math.floor(state.jeep.maxZ));
+    rows.push(["Best Endless Distance", `${best} m`]);
+  }
+  if (reason === "Jeep Flipped") {
+    state.crash = { timer: CONFIG.BACKFLIP.CRASH_SEC, rows }; // let the rollover play out first
+  } else {
+    showEndScreen(rows, "Restart (Space)");
+  }
 }
 
 /**
@@ -837,12 +1049,47 @@ function showEndScreen(rows, buttonText) {
 }
 
 /**
+ * Roll the jeep onto its roof and let it slide to a halt, then show the end screen.
+ */
+function updateCrash(dt) {
+  const crash = state.crash;
+  if (!crash) return;
+  const jeep = state.jeep;
+  const way = Math.sign(jeep.pitch) || 1;
+  if (Math.abs(jeep.roll) < 2) {
+    jeep.pitch = way * Math.min(Math.PI, Math.abs(jeep.pitch) + CONFIG.BACKFLIP.CRASH_SPIN * dt);
+  }
+  jeep.speed *= Math.max(0, 1 - 2.2 * dt);
+  jeep.z += jeep.speed * dt;
+  const ground = sampleSurface(jeep.z);
+  if (ground.solid) jeep.y += (ground.y - 0.5 - jeep.y) * Math.min(1, dt * 6);
+  crash.timer -= dt;
+  if (crash.timer <= 0) {
+    state.crash = null;
+    showEndScreen(crash.rows, "Restart (Space)");
+  }
+}
+
+function saveBestDistance(meters) {
+  let best = meters;
+  try {
+    best = Math.max(meters, Number(localStorage.getItem(CONFIG.BEST_KEY)) || 0);
+    localStorage.setItem(CONFIG.BEST_KEY, String(best));
+  } catch (err) {
+    // storage blocked: only this run's distance is known
+  }
+  return best;
+}
+
+/**
  * Initialize plain-JS local webcam tracking buffer after permission is granted.
  */
 function setupEyeTrackingStream(stream) {
   state.gaze.stream = stream;
   state.gaze.enabled = true;
+  state.gaze.purpose = state.settings.control === "body" ? "body" : "look";
   beginCalibration();
+  updateEyeLookStatus(); // shows the body preview while calibrating
   for (const track of stream.getVideoTracks()) {
     // Camera unplugged or permission revoked mid-run: fall back to mouse look
     track.addEventListener("ended", () => {
@@ -885,6 +1132,7 @@ function stopEyeTracking() {
     video.srcObject = null;
   }
   state.gaze.video = null;
+  resetBodyTracker();
   updateEyeLookStatus();
 }
 
@@ -894,6 +1142,7 @@ function beginCalibration() {
   state.gaze.calSumX = 0;
   state.gaze.calSumY = 0;
   state.gaze.calSamples = 0;
+  resetBodyTracker();
 }
 
 /**
@@ -949,6 +1198,11 @@ function updateEyeTracking(dt) {
       CONFIG.MOUSE_LOOK_SMOOTHING,
       dt
     );
+    return;
+  }
+  if (state.gaze.purpose === "body") {
+    updateBodyTracking(dt);
+    easeGaze(state.body.steer * CONFIG.BODY.VIEW_TURN, 0, CONFIG.EYE_LOOK_SMOOTHING, dt);
     return;
   }
 
@@ -1016,7 +1270,7 @@ function recalibrateEyeLook() {
   }
   beginCalibration();
   updateEyeLookStatus();
-  state.floatingText = { text: "Look straight ahead…", timer: CONFIG.EYE_CALIBRATION_SEC, color: "#6ee7b7" };
+  state.floatingText = { text: state.gaze.purpose === "body" ? "Sit still…" : "Look straight ahead…", timer: CONFIG.EYE_CALIBRATION_SEC, color: "#6ee7b7" };
 }
 
 /**
@@ -1029,6 +1283,8 @@ function toggleEyeLook() {
   state.gaze.enabled = !state.gaze.enabled;
   if (state.gaze.enabled) {
     recalibrateEyeLook();
+  } else {
+    resetBodyTracker();
   }
   updateEyeLookStatus();
 }
@@ -1062,15 +1318,16 @@ async function handleEnableCamera() {
 
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     state.gaze.enabled = false;
-    showCameraFeedback("Camera needs https:// or localhost, or is not supported here. Choose Play Without Camera to drive with mouse look.");
+    showCameraFeedback("Camera needs https:// or localhost, or is not supported here. Choose Controls and play without the camera.");
     return;
   }
 
   if (!canReadCanvasPixels()) {
-    showCameraFeedback("This browser's anti-fingerprinting protection hides camera pixels, so eye look cannot work. Allow canvas access for this page (icon in the address bar) and try again, or choose Play Without Camera.");
+    showCameraFeedback("This browser's anti-fingerprinting protection hides camera pixels, so camera features cannot work. Allow canvas access for this page (icon in the address bar) and try again, or play without the camera.");
     return;
   }
 
+  stopEyeTracking();
   dom.enableCameraBtn.disabled = true;
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" } });
@@ -1080,14 +1337,16 @@ async function handleEnableCamera() {
       return;
     }
     setupEyeTrackingStream(stream);
-    showCameraFeedback("Calibrating — look straight at the center of the screen…");
+    showCameraFeedback(state.gaze.purpose === "body"
+      ? "Sit up straight with your head in the white box and hold still…"
+      : "Calibrating: look straight at the center of the screen…");
     await waitForCalibration();
     if (state.mode === "start") {
       startGame();
     }
   } catch (err) {
     stopEyeTracking();
-    showCameraFeedback("Camera permission denied or unavailable. You can still play without camera.");
+    showCameraFeedback("Camera permission denied or unavailable. Choose Controls to play without it.");
   } finally {
     dom.enableCameraBtn.disabled = false;
   }
@@ -1129,7 +1388,7 @@ function normalizeAngleRad(angle) {
 /**
  * Spawn biome-colored tire particles while driving on solid terrain.
  */
-function spawnTireParticles(biome, intensity) {
+function spawnTireParticles(biome, intensity, color = biome.particle) {
   if (state.particles.length > 90 || Math.random() > intensity) {
     return;
   }
@@ -1140,7 +1399,7 @@ function spawnTireParticles(biome, intensity) {
     return;
   }
   state.particles.push({
-    x: side * (1.5 + Math.random() * 0.6),
+    x: state.jeep.x + side * (1.5 + Math.random() * 0.6),
     z,
     y: ground.y + 0.1,
     vx: side * (0.6 + Math.random() * 2.4),
@@ -1149,8 +1408,78 @@ function spawnTireParticles(biome, intensity) {
     life: 0.45 + Math.random() * 0.35,
     maxLife: 0.8,
     size: 3 + Math.random() * 5,
-    color: biome.particle,
+    color,
   });
+}
+
+/**
+ * Engine pull for the current gear. The automatic always gives steady power.
+ */
+function getEnginePull(jeep) {
+  const G = CONFIG.GEARS;
+  if (state.settings.gears === "auto" || jeep.speed < 0) return 1;
+  const revs = jeep.speed / G.TOP[jeep.gear - 1];
+  if (revs >= 1) return 0;
+  if (jeep.gear > 1 && revs < G.LUG_BELOW) return G.LUG_PULL + (1 - G.LUG_PULL) * (revs / G.LUG_BELOW) * 0.8;
+  return revs > G.POWER_FROM ? G.POWER_PULL : 1;
+}
+
+function updateAutoGear(jeep) {
+  if (state.settings.gears === "manual") return;
+  const { TOP } = CONFIG.GEARS;
+  const index = TOP.findIndex((top) => jeep.speed < top * 0.92);
+  jeep.gear = index < 0 ? TOP.length : index + 1;
+}
+
+function shiftGear(step) {
+  if (state.mode !== "playing" || state.settings.gears !== "manual") return;
+  state.jeep.gear = Math.max(1, Math.min(CONFIG.GEARS.TOP.length, state.jeep.gear + step));
+}
+
+function getGearLabel() {
+  const jeep = state.jeep;
+  const letter = state.settings.gears === "manual" ? "M" : "D";
+  return jeep.speed < -0.3 ? "R" : `${letter}${jeep.gear}`;
+}
+
+/**
+ * Steer: the heading follows the wheel, and sideways speed follows the heading as far as grip allows.
+ */
+function updateSteering(biome, patch, dt) {
+  const jeep = state.jeep;
+  const S = CONFIG.STEERING;
+  const change = state.steerInput - jeep.steer;
+  jeep.steer += Math.sign(change) * Math.min(Math.abs(change), S.INPUT_RATE * dt);
+  if (jeep.grounded) {
+    const speed = Math.abs(jeep.speed);
+    const grip = (patch ? HAZARD_KINDS[patch.kind].steer : 1) * (0.6 + 0.4 * biome.grip);
+    const maxYaw = S.MAX_YAW_SLOW + (S.MAX_YAW_FAST - S.MAX_YAW_SLOW) * Math.min(1, speed / CONFIG.MAX_FORWARD_SPEED);
+    jeep.yaw += (jeep.steer * maxYaw - jeep.yaw) * Math.min(1, S.YAW_RESPONSE * grip * Math.min(1, speed / 4) * dt);
+    const tires = patch && patch.kind === "ice" ? S.ICE_GRIP : S.TIRE_GRIP * grip;
+    jeep.vx += (jeep.speed * Math.sin(jeep.yaw) - jeep.vx) * Math.min(1, tires * dt);
+  }
+  if (!jeep.stuck) {
+    jeep.x += (jeep.vx + getWind()) * dt;
+  }
+
+  // Roadside bank, narrowing to the posts and ropes at gaps and bridges
+  let limit = S.BANK_X;
+  for (const hole of track.holes) {
+    const away = Math.max(hole.startM - jeep.z, jeep.z - hole.endM, 0);
+    limit = Math.min(limit, S.RAIL_X + (S.BANK_X - S.RAIL_X) * Math.min(1, away / S.FUNNEL_M));
+  }
+  jeep.bankCooldown = Math.max(0, jeep.bankCooldown - dt);
+  if (Math.abs(jeep.x) > limit) {
+    const side = Math.sign(jeep.x);
+    const push = Math.max(0, jeep.vx * side);
+    jeep.x = side * limit;
+    jeep.vx = -side * push * 0.3;
+    if (push > 1.5 && jeep.bankCooldown === 0) {
+      jeep.bankCooldown = CONFIG.HEALTH.BANK_COOLDOWN_SEC;
+      jeep.speed *= 0.86;
+      damageJeep(push * CONFIG.HEALTH.BANK_DAMAGE, "SCRAPE");
+    }
+  }
 }
 
 /**
@@ -1163,6 +1492,20 @@ function updateSimulation(dt) {
 
   const jeep = state.jeep;
   const biome = getBiomeAt(jeep.z);
+  if (!state.training) {
+    updateLevel(dt);
+  }
+  streamEndless();
+  updateHazards(dt);
+  const patch = getPatchUnder(jeep);
+  updateStuck(patch, dt);
+  updateSteering(biome, patch, dt);
+  if (state.mode !== "playing") {
+    return; // a crash ended the run
+  }
+  updateAutoGear(jeep);
+  state.hitFlash = Math.max(0, state.hitFlash - dt * 1.8);
+  spawnSmoke(dt);
   const halfWheelbase = CONFIG.WHEELBASE_M * 0.5;
   const frontSample = sampleSurface(jeep.z + halfWheelbase);
   const rearSample = sampleSurface(jeep.z - halfWheelbase);
@@ -1225,6 +1568,8 @@ function updateSimulation(dt) {
     const hitCliff = supportY - jeep.y > CONFIG.CLIFF_STEP_M && !sampleSurface(jeep.prevZ).solid;
     if (hitCliff) {
       jeep.z = jeep.prevZ;
+      if (jeep.speed > 4) damageJeep(CONFIG.HEALTH.CLIFF_DAMAGE, "CLIFF");
+      if (state.mode !== "playing") return;
       jeep.speed = 0;
       jeep.suspensionVel -= 3;
     } else {
@@ -1232,6 +1577,10 @@ function updateSimulation(dt) {
       jeep.grounded = true;
       if (impactVy < -5) {
         jeep.suspensionVel += impactVy * 0.35;
+      }
+      if (impactVy < -CONFIG.HEALTH.HARD_LANDING_VY) {
+        damageJeep(Math.min(CONFIG.HEALTH.MAX_LANDING_DAMAGE, (-impactVy - CONFIG.HEALTH.HARD_LANDING_VY) * CONFIG.HEALTH.LANDING_DAMAGE), "HARD LANDING");
+        if (state.mode !== "playing") return;
       }
     }
   }
@@ -1242,8 +1591,11 @@ function updateSimulation(dt) {
 
   // Throttle, braking, biome drag, and loose-bridge speed penalty
   const onLooseBridge = !!(activeBridge && !activeBridge.collapsed && jeep.grounded);
-  const traction = biome.grip * (onLooseBridge ? CONFIG.BRIDGE.TRACTION_MULT : 1.0);
-  const extraDrag = biome.drag + (onLooseBridge ? CONFIG.BRIDGE.LOOSE_DRAG : 0);
+  const patchTraction = patch && !patch.escaped ? HAZARD_KINDS[patch.kind].traction : 1;
+  const traction = biome.grip * patchTraction * (onLooseBridge ? CONFIG.BRIDGE.TRACTION_MULT : 1.0);
+  const patchDrag = patch && !patch.escaped ? HAZARD_KINDS[patch.kind].drag * (patch.sticky ? 3 : 1) : 0;
+  const offroadDrag = !onLooseBridge && Math.abs(jeep.x) > CONFIG.STEERING.ROAD_EDGE_M ? CONFIG.STEERING.OFFROAD_DRAG : 0;
+  const extraDrag = biome.drag + (onLooseBridge ? CONFIG.BRIDGE.LOOSE_DRAG : 0) + patchDrag + offroadDrag;
 
   if (jeep.grounded) {
     const frontY = frontSample.solid ? frontSample.y : supportY;
@@ -1251,33 +1603,54 @@ function updateSimulation(dt) {
     const groundSlope = Math.atan2(frontY - rearY, CONFIG.WHEELBASE_M);
 
     if (state.keys.forward) {
-      jeep.speed += CONFIG.ENGINE_ACCEL * traction * dt;
+      if (jeep.speed < -CONFIG.BACKFLIP.REVERSE_SPEED) {
+        jeep.tippingBack = true; // drive slammed on while rolling back fast
+      }
+      jeep.speed += CONFIG.ENGINE_ACCEL * traction * getEnginePull(jeep) * dt;
     } else if (state.keys.backward) {
       if (jeep.speed > 0.4) {
         jeep.speed -= CONFIG.BRAKE_DECEL * traction * dt;
       } else {
         jeep.speed -= CONFIG.REVERSE_ACCEL * traction * dt;
       }
+    } else if (jeep.speed < 0) {
+      jeep.speed = Math.min(0, jeep.speed + CONFIG.BACKFLIP.COAST_DECEL * dt);
+    }
+    const gearTop = CONFIG.GEARS.TOP[jeep.gear - 1];
+    if (state.settings.gears === "manual" && jeep.speed > gearTop) {
+      jeep.speed = Math.max(gearTop, jeep.speed - CONFIG.GEARS.OVERREV_DECEL * dt); // engine braking
     }
 
     // Slope gravity & rolling drag
     jeep.speed -= Math.sin(groundSlope) * CONFIG.GRAVITY * CONFIG.SLOPE_GRAVITY_FACTOR * dt;
     jeep.speed -= jeep.speed * extraDrag * dt;
-    jeep.speed = Math.max(-CONFIG.MAX_REVERSE_SPEED, Math.min(CONFIG.MAX_FORWARD_SPEED, jeep.speed));
+    jeep.speed = Math.max(-CONFIG.MAX_REVERSE_SPEED, Math.min(CONFIG.MAX_FORWARD_SPEED * getDamageSpeedFactor(), jeep.speed));
+    if (jeep.stuck) {
+      jeep.speed = 0;
+    }
 
     // Align chassis pitch to slope via spring-damper
     const pitchError = normalizeAngleRad(groundSlope - jeep.pitch);
-    const tipping = Math.abs(pitchError) > (CONFIG.TIP_OVER_ANGLE_DEG * Math.PI) / 180;
-    const pitchAccel = tipping
+    const leanBack = (-pitchError * 180) / Math.PI;
+    if (leanBack > CONFIG.BACKFLIP.LEAN_DEG) {
+      jeep.tippingBack = true;
+    }
+    const tipping = jeep.tippingBack || Math.abs(pitchError) > (CONFIG.TIP_OVER_ANGLE_DEG * Math.PI) / 180;
+    const pitchAccel = jeep.tippingBack
+      ? CONFIG.TIP_OVER_ACCEL
+      : tipping
       ? -Math.sign(pitchError) * CONFIG.TIP_OVER_ACCEL
       : pitchError * CONFIG.GROUND_PITCH_SPRING - jeep.pitchVel * CONFIG.GROUND_PITCH_DAMPING;
     jeep.pitchVel += pitchAccel * dt;
     jeep.pitch = normalizeAngleRad(jeep.pitch + jeep.pitchVel * dt);
 
-    // Bridge roll sway
+    // Roll: bridge sway, or cornering lean plus the sideways slope of the ground
+    const sideSlope = onLooseBridge || Math.abs(jeep.x) < 4 ? 0
+      : Math.atan2(terrainHeight(jeep.x + 0.9, jeep.z) - terrainHeight(jeep.x - 0.9, jeep.z), 1.8);
+    const cornering = -jeep.steer * CONFIG.STEERING.CORNER_ROLL * Math.min(1, Math.abs(jeep.speed) / 20);
     const targetRoll = onLooseBridge
       ? Math.sin(activeBridge.swayPhase) * CONFIG.BRIDGE.SWAY_AMP_RAD
-      : 0;
+      : cornering - sideSlope;
     jeep.roll += (targetRoll - jeep.roll) * Math.min(1, dt * 8);
 
     if (Math.abs(jeep.speed) > 4) {
@@ -1302,7 +1675,7 @@ function updateSimulation(dt) {
 
   // Integrate position
   jeep.prevZ = jeep.z;
-  jeep.z += jeep.speed * dt;
+  jeep.z += jeep.speed * Math.cos(jeep.yaw) * dt;
   if (jeep.z < CONFIG.MIN_Z) {
     jeep.z = CONFIG.MIN_Z;
     jeep.speed = 0;
@@ -1318,7 +1691,7 @@ function updateSimulation(dt) {
   // Fuel consumption
   const activeThrottle = state.keys.forward || state.keys.backward ? 1 : 0;
   const speedRatio = Math.min(1, Math.abs(jeep.speed) / 15);
-  const drainRate = (CONFIG.FUEL_DRAIN_BASE * speedRatio + CONFIG.FUEL_DRAIN_THROTTLE * activeThrottle) * biome.fuelMult;
+  const drainRate = (CONFIG.FUEL_DRAIN_BASE * speedRatio + CONFIG.FUEL_DRAIN_THROTTLE * activeThrottle) * biome.fuelMult * getFuelLevelMultiplier();
   state.fuel = Math.max(0, state.fuel - drainRate * dt);
 
   // Max forward distance & pickups
@@ -1327,8 +1700,13 @@ function updateSimulation(dt) {
   }
 
   for (const canister of state.canisters) {
-    if (!canister.collected && Math.abs(jeep.z - canister.z) < CONFIG.CANISTER_PICKUP_RADIUS_M && Math.abs(jeep.y - canister.y) < 3.4) {
+    if (!canister.collected && Math.abs(jeep.z - canister.z) < CONFIG.CANISTER_PICKUP_RADIUS_M && Math.abs(jeep.x - canister.x) < 2 && Math.abs(jeep.y - canister.y) < 3.4) {
       canister.collected = true;
+      if (canister.kind === "repair") {
+        state.health = Math.min(CONFIG.HEALTH.MAX, state.health + CONFIG.HEALTH.REPAIR);
+        state.floatingText = { text: "+BODY REPAIR", timer: 1.3, color: "#7dd3fc" };
+        continue;
+      }
       state.canistersCollected += 1;
       state.fuel = Math.min(100, state.fuel + CONFIG.FUEL_CANISTER_RESTORE);
       state.floatingText = { text: "+50  +FUEL!", timer: 1.3, color: "#4ade80" };
@@ -1408,9 +1786,10 @@ function toCameraSpace(wx, wy, wz, cam) {
   const sinYaw = Math.sin(cam.yaw);
   const cosP = Math.cos(cam.pitch);
   const sinP = Math.sin(cam.pitch);
-  const forward = wx * sinYaw + dz * cosYaw;
+  const dx = wx - cam.x;
+  const forward = dx * sinYaw + dz * cosYaw;
   return {
-    x: wx * cosYaw - dz * sinYaw,
+    x: dx * cosYaw - dz * sinYaw,
     y: dy * cosP - forward * sinP,
     z: dy * sinP + forward * cosP,
   };
@@ -1505,8 +1884,8 @@ function toCss(rgb, alpha = 1) {
  */
 function getSkyColors(z) {
   const biome = getBiomeAt(z);
-  const next = track.biome ? null : BIOME_LIST[BIOME_LIST.indexOf(biome) + 1];
-  const t = next ? smoothstep01((z - biome.endM) / CONFIG.RENDER.SKY_BLEND_M + 1) : 0;
+  const next = track.biome ? null : BIOME_LIST[(BIOME_LIST.indexOf(biome) + 1) % (track.endless ? BIOME_LIST.length : 99)];
+  const t = next ? smoothstep01((z - getBiomeEnd(z)) / CONFIG.RENDER.SKY_BLEND_M + 1) : 0;
   const blend = (key) => (t > 0 ? mixRgb(hexToRgb(biome[key]), hexToRgb(next[key]), t) : hexToRgb(biome[key]));
   return { top: blend("skyTop"), horizon: blend("skyHorizon") };
 }
@@ -1731,6 +2110,11 @@ function renderWorld(w, h, cam, sky) {
       renderBridgeStrip(getBridgeAt(mid), zNear, zFar, w, h, cam);
     }
 
+    for (const hazard of state.hazards) {
+      if (hazard.shown && !hazard.hit && hazard.z >= zNear && hazard.z < zFar) {
+        renderHazard(hazard, w, h, cam);
+      }
+    }
     for (const canister of state.canisters) {
       if (!canister.collected && canister.z >= zNear && canister.z < zFar) {
         renderCanister(canister, w, h, cam);
@@ -1905,15 +2289,30 @@ function renderBridgeStrip(bridge, zNear, zFar, w, h, cam) {
 }
 
 /**
- * Glowing red jerrycan with ground shadow.
+ * Flat patch or solid block for a terrain hazard.
+ */
+function renderHazard(hazard, w, h, cam) {
+  const { x, z, halfW, halfL, kind } = hazard;
+  const colors = { soft: "#f0cf8c", ice: "#a5e3ff", bog: "#1d1108", rock: "#5d6368", roller: "#4c5156", log: "#5b3a1e" };
+  if (!HAZARD_KINDS[kind].solid) {
+    fillStrip(x - halfW, x + halfW, z - halfL, getBaseTerrainY(z - halfL) + 0.05, z + halfL, getBaseTerrainY(z + halfL) + 0.05, colors[kind], cam, w, h);
+    return;
+  }
+  const y = getBaseTerrainY(z);
+  const tall = kind === "log" ? 0.6 : 1.4;
+  fillWorldPoly([[x - halfW, y, z], [x + halfW, y, z], [x + halfW * 0.7, y + tall, z], [x - halfW * 0.7, y + tall, z]], colors[kind], cam, w, h);
+}
+
+/**
+ * Glowing jerrycan (red) or repair kit (blue) with ground shadow.
  */
 function renderCanister(canister, w, h, cam) {
   const bobY = Math.sin(state.elapsedTime * 3.5 + canister.id) * 0.22;
-  const p = projectPoint(0, canister.y + bobY, canister.z, cam, w, h);
+  const p = projectPoint(canister.x, canister.y + bobY, canister.z, cam, w, h);
   if (!p) {
     return;
   }
-  const shadow = projectPoint(0, canister.y - 0.85, canister.z, cam, w, h);
+  const shadow = projectPoint(canister.x, canister.y - 0.85, canister.z, cam, w, h);
   const cw = Math.max(5, p.scale * 0.78);
   const ch = cw * 1.28;
   if (shadow) {
@@ -1930,7 +2329,7 @@ function renderCanister(canister, w, h, cam) {
   ctx.arc(p.x, p.y, cw * 1.4, 0, Math.PI * 2);
   ctx.fill();
 
-  ctx.fillStyle = "#dc2626";
+  ctx.fillStyle = canister.kind === "repair" ? "#2563eb" : "#dc2626";
   ctx.fillRect(p.x - cw * 0.5, p.y - ch * 0.5, cw, ch);
   ctx.fillStyle = "#991b1b";
   ctx.fillRect(p.x + cw * 0.18, p.y - ch * 0.5, cw * 0.32, ch);
@@ -1986,9 +2385,10 @@ function renderScene() {
   const gazePitchRad = (state.gaze.pitchDeg * Math.PI) / 180;
 
   const cam = {
+    x: jeep.x,
     z: jeep.z,
     y: jeep.y + CONFIG.RENDER.CAMERA_HEIGHT_M + jeep.suspensionOffset * 0.45,
-    yaw: gazeYawRad,
+    yaw: gazeYawRad + jeep.yaw,
     pitch: jeep.pitch + gazePitchRad,
   };
 
@@ -2066,6 +2466,12 @@ function drawDashDial(x, y, r, ratio, needleColor, label) {
  */
 function getHazardWarning() {
   const jeep = state.jeep;
+  if (jeep.stuck) {
+    return { danger: true, text: "STUCK IN MUD: TAP ↑ AND ↓ IN TURN", progress: jeep.stuck.progress };
+  }
+  if (jeep.speed < -CONFIG.BACKFLIP.WARN_SPEED) {
+    return { danger: true, text: "TOO FAST BACKWARD: LET GO, OR YOU WILL FLIP" };
+  }
   if (jeep.onBridgeId) {
     const danger = jeep.speed < CONFIG.BRIDGE.MIN_SAFE_SPEED;
     return { danger, text: danger ? "⚠ BRIDGE SLACKENING — ACCELERATE NOW!" : "⚠ LOOSE BRIDGE — KEEP SPEED UP!" };
@@ -2073,12 +2479,39 @@ function getHazardWarning() {
   const { WARN_DISTANCE_M, SAFE_SPEED } = CONFIG.GAP_RAMP;
   const gap = track.gaps.find((g) => jeep.z <= g.startM && g.startM - jeep.z < WARN_DISTANCE_M);
   if (!gap) {
-    return null;
+    return getTerrainWarning();
   }
   return {
     danger: jeep.speed < SAFE_SPEED,
     text: `⚠ GAP IN ${Math.ceil(gap.startM - jeep.z)} m — JUMP AT ${Math.ceil((SAFE_SPEED * 3.6) / 5) * 5}+ km/h`,
   };
+}
+
+/**
+ * Nearest hazard in the jeep's path with the way around it, or a crosswind notice.
+ */
+function getTerrainWarning() {
+  const jeep = state.jeep;
+  const H = CONFIG.HAZARDS;
+  let nearest = null;
+  for (const h of state.hazards) {
+    const ahead = h.z - jeep.z;
+    if (!h.shown || h.hit || h.escaped || ahead < 0 || ahead > H.WARN_M || (nearest && nearest.z < h.z)) continue;
+    const inPath = h.kind === "roller" || Math.abs(h.x - jeep.x) < h.halfW + H.JEEP_HALF_WIDTH + 0.4;
+    if (inPath) nearest = h;
+  }
+  if (nearest) {
+    const { name, solid } = HAZARD_KINDS[nearest.kind];
+    if (nearest.kind === "roller") return { danger: true, text: `⚠ ${name}: WATCH ITS PATH` };
+    if (nearest.sticky) return { danger: false, text: `⚠ ${name} AHEAD` };
+    const left = Math.abs(nearest.x - jeep.x) > 0.3 ? nearest.x > jeep.x : nearest.x > 0;
+    return { danger: solid || nearest.kind === "bog", text: `⚠ ${name} AHEAD: STEER ${left ? "◀ LEFT" : "RIGHT ▶"}` };
+  }
+  const wind = getWind();
+  if (Math.abs(wind) > 0.6) {
+    return { danger: false, text: wind > 0 ? "CROSSWIND ▶▶ STEER LEFT" : "◀◀ CROSSWIND: STEER RIGHT" };
+  }
+  return null;
 }
 
 /**
@@ -2195,7 +2628,7 @@ function renderCockpit(w, h, currentBiome) {
   const wheelX = w * 0.35;
   const wheelY = h * 0.93;
   const wheelR = Math.min(w, h) * 0.145;
-  const wheelTurn = jeep.roll * 1.8 + (state.keys.forward ? Math.sin(state.elapsedTime * 15) * 0.025 : 0);
+  const wheelTurn = jeep.steer * 0.9 + jeep.roll * 1.8 + (state.keys.forward ? Math.sin(state.elapsedTime * 15) * 0.025 : 0);
   ctx.save();
   ctx.translate(wheelX, wheelY);
   ctx.rotate(wheelTurn);
@@ -2271,7 +2704,12 @@ function renderLabels(w, h, currentBiome) {
     const warning = getHazardWarning();
     if (warning) {
       ctx.fillStyle = warning.danger ? "rgba(220, 38, 38, 0.9)" : "rgba(180, 83, 9, 0.9)";
-      ctx.fillRect(w * 0.5 - 165, labelY + 34, 330, 30);
+      const boxW = Math.min(w - 16, ctx.measureText(warning.text).width + 40);
+      ctx.fillRect(w * 0.5 - boxW / 2, labelY + 34, boxW, 30);
+      if (warning.progress !== undefined) {
+        ctx.fillStyle = "#4ade80";
+        ctx.fillRect(w * 0.5 - boxW / 2, labelY + 64, boxW * Math.min(1, warning.progress), 8);
+      }
       ctx.fillStyle = "#ffffff";
       ctx.fillText(warning.text, w * 0.5, labelY + 54);
     }
@@ -2318,9 +2756,15 @@ function frame(timestamp) {
   const dt = Math.max(0, Math.min(frameSec, CONFIG.RENDER.MAX_DT));
   adaptRenderScale(frameSec);
   lastTimestamp = timestamp;
-  state.elapsedTime += dt;
+  if (state.mode !== "paused") {
+    state.elapsedTime += dt; // also freezes rain, wipers, and wheel movement
+  }
 
   updateEyeTracking(dt);
+  if (!isDemoDriving()) {
+    syncDriveKeys(); // body control changes without key events
+  }
+  updateCrash(dt);
   // Equal sub-steps keep physics consistent on 30 Hz through 240 Hz displays (none when dt is 0)
   const steps = Math.ceil(dt / CONFIG.RENDER.PHYSICS_STEP - 1e-6);
   for (let i = 0; i < steps && state.mode === "playing"; i++) {
@@ -2342,8 +2786,11 @@ function frame(timestamp) {
  * Derive drive intent from held keys, so releasing one of two held keys keeps driving.
  */
 function syncDriveKeys() {
-  state.keys.forward = FORWARD_KEYS.some((code) => heldKeys.has(code));
-  state.keys.backward = BACKWARD_KEYS.some((code) => heldKeys.has(code));
+  const held = (codes) => codes.some((code) => heldKeys.has(code));
+  state.keys.forward = held(FORWARD_KEYS);
+  state.keys.backward = held(BACKWARD_KEYS);
+  // Steering keys win over leaning, so a body driver can still take over
+  state.steerInput = held(LEFT_KEYS) || held(RIGHT_KEYS) ? Number(held(RIGHT_KEYS)) - Number(held(LEFT_KEYS)) : state.body.steer;
 }
 
 /**
@@ -2357,9 +2804,10 @@ function bindEvents() {
       return; // leave browser shortcuts alone
     }
     const isSpace = event.code === "Space";
-    const isDriveKey = FORWARD_KEYS.includes(event.code) || BACKWARD_KEYS.includes(event.code);
-    // On the start screen Space must still activate the focused button
-    if (event.code.startsWith("Arrow") || (isSpace && state.mode !== "start")) {
+    const isDriveKey = DRIVE_KEYS.includes(event.code);
+    // In the menus Space must still activate the focused button
+    const inMenu = state.mode === "start" || state.mode === "paused";
+    if (!inMenu && (event.code.startsWith("Arrow") || isSpace)) {
       event.preventDefault();
     }
     if (isDriveKey) {
@@ -2367,7 +2815,16 @@ function bindEvents() {
       syncDriveKeys();
     } else if (event.code === "KeyC") {
       recalibrateEyeLook();
-    } else if (isSpace && !event.repeat && state.mode !== "start") {
+    } else if (event.code === "KeyE") {
+      shiftGear(1);
+    } else if (event.code === "KeyQ") {
+      shiftGear(-1);
+    } else if (event.code === "KeyT" && state.mode === "playing" && !event.repeat) {
+      changeSetting("gears", state.settings.gears === "auto" ? "manual" : "auto");
+    } else if ((event.code === "KeyP" || event.code === "Escape") && !event.repeat) {
+      if (state.mode === "paused") resumeGame();
+      else pauseGame();
+    } else if (isSpace && !event.repeat && !inMenu) {
       restartCurrent();
     }
   });
@@ -2394,6 +2851,16 @@ function bindEvents() {
   dom.playNoCameraBtn.addEventListener("click", playWithoutCamera);
   dom.eyeLookStatus.addEventListener("click", toggleEyeLook);
   dom.recalibrateBtn.addEventListener("click", recalibrateEyeLook);
+  dom.pauseBtn.addEventListener("click", pauseGame);
+  dom.resumeBtn.addEventListener("click", resumeGame);
+  dom.pauseRestartBtn.addEventListener("click", () => {
+    resumeGame();
+    restartCurrent();
+  });
+  dom.exitBtn.addEventListener("click", () => {
+    closePauseMenu();
+    openMenu();
+  });
   dom.hudRestartBtn.addEventListener("click", () => {
     restartCurrent();
     dom.hudRestartBtn.blur();
@@ -2404,6 +2871,82 @@ function bindEvents() {
     startTest();
   });
   dom.endTestBtn.addEventListener("click", startTest);
+  dom.menuBtn.addEventListener("click", openMenu);
+  dom.options.addEventListener("change", (event) => changeSetting(event.target.name, event.target.value));
+}
+
+/**
+ * Apply and remember a menu choice: game mode, control method, or gearbox.
+ */
+function changeSetting(name, value) {
+  state.settings[name] = value;
+  if (name === "gears") updateAutoGear(state.jeep);
+  try {
+    localStorage.setItem(CONFIG.SETTINGS_KEY, JSON.stringify(state.settings));
+  } catch (err) {
+    // storage blocked: the choice lasts for this visit
+  }
+  updateOptions();
+}
+
+function loadSettings() {
+  const allowed = { game: ["run", "endless"], control: ["keys", "body"], gears: ["auto", "manual"] };
+  let saved = {};
+  try {
+    saved = JSON.parse(localStorage.getItem(CONFIG.SETTINGS_KEY)) || {};
+  } catch (err) {
+    // missing or unreadable: keep the defaults
+  }
+  for (const name in allowed) {
+    if (allowed[name].includes(saved[name])) state.settings[name] = saved[name];
+  }
+}
+
+/**
+ * Show the chosen options, what they mean, and the matching start buttons.
+ */
+function updateOptions() {
+  const { game, control, gears } = state.settings;
+  for (const input of dom.options.querySelectorAll("input")) {
+    input.checked = state.settings[input.name] === input.value;
+  }
+  const notes = [
+    game === "run" ? "Run: reach the flag at 1000 m. It gets harder the longer you take." : "Endless: no finish line. See how far you get.",
+    control === "body"
+      ? "Body: lean left or right to steer, with ↑ to drive and ↓ to brake. Uses your camera. Video never leaves this page."
+      : "Controls: ↑ drive, ↓ brake and reverse, ← → steer. W A S D works too.",
+    gears === "manual" ? "Manual: E shifts up, Q shifts down." : "Auto: the jeep changes gear for you.",
+  ];
+  dom.optionNote.replaceChildren(...notes.map((text) => {
+    const line = document.createElement("li");
+    line.textContent = text;
+    return line;
+  }));
+  const body = control === "body";
+  dom.playNoCameraBtn.classList.toggle("hidden", body);
+  dom.eyeLookNote.classList.toggle("hidden", body);
+  setText(dom.enableCameraBtn, body ? "Turn On Camera and Start" : "Start With Eye Look");
+  dom.enableCameraBtn.className = body ? "btn btn-primary" : "btn btn-secondary";
+  setText(dom.controlsHint, `${body ? "Lean: steer • ↑ Drive • ↓ Brake, reverse, nose down" : "↑ Drive • ↓ Brake, reverse, nose down • ← → Steer"} • ${gears === "manual" ? "E / Q: Shift • " : ""}T: Auto or manual • C: Recalibrate • P: Pause • Space: Restart`);
+}
+
+/**
+ * Leave the current run for the start screen, switching the camera off.
+ */
+function openMenu() {
+  stopEyeTracking();
+  state.training = null;
+  setTrack(TRACKS.main);
+  resetDrive(0, CONFIG.INITIAL_FUEL_PERCENT);
+  state.mode = "start";
+  dom.endScreen.classList.add("hidden");
+  dom.hud.classList.add("hidden");
+  dom.controlsHint.classList.add("hidden");
+  dom.lessonCard.classList.add("hidden");
+  dom.lessonBanner.classList.add("hidden");
+  dom.cameraFeedback.classList.add("hidden");
+  dom.startScreen.classList.remove("hidden");
+  updateStartScreen();
 }
 
 /**
@@ -2432,6 +2975,8 @@ function init() {
     if (renderer3d) renderer3d.setTrack(track);
     resizeCanvas();
   });
+  loadSettings();
+  updateOptions();
   setTrack(TRACKS.main);
   resetWorldObjects();
   resizeCanvas();

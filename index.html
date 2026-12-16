@@ -23,9 +23,24 @@
         </div>
       </div>
 
-      <div class="hud-group">
+      <div class="hud-group hud-fuel-group">
+        <div class="hud-label-row">
+          <span class="hud-label">Body</span>
+          <span id="healthValue" class="hud-value">100%</span>
+        </div>
+        <div class="fuel-bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100" aria-label="Jeep body health">
+          <div id="healthFill" class="fuel-bar-fill health-fill"></div>
+        </div>
+      </div>
+
+      <div class="hud-group hud-speed-group">
         <span class="hud-label">Speed</span>
         <span id="speedValue" class="hud-value">0 km/h</span>
+      </div>
+
+      <div class="hud-group">
+        <span class="hud-label">Gear</span>
+        <span id="gearValue" class="hud-value">D1</span>
       </div>
 
       <div class="hud-group hud-route-group">
@@ -45,6 +60,11 @@
       </div>
 
       <div class="hud-group">
+        <span class="hud-label">Level</span>
+        <span id="levelValue" class="hud-value">1</span>
+      </div>
+
+      <div class="hud-group">
         <span class="hud-label">Score</span>
         <span id="scoreValue" class="hud-value">0</span>
       </div>
@@ -52,19 +72,18 @@
       <div class="hud-group hud-status-group">
         <button id="eyeLookStatus" class="status-pill status-off" type="button" title="Toggle eye look" disabled>Eye Look: Off</button>
         <button id="recalibrateBtn" class="btn btn-small hidden" type="button">Recalibrate (C)</button>
+        <button id="pauseBtn" class="btn btn-small" type="button">Pause</button>
         <button id="hudRestartBtn" class="btn btn-small" type="button">Restart</button>
       </div>
     </header>
 
     <!-- Controls Hint -->
-    <div id="controlsHint" class="controls-hint hidden">
-      <span>→ ↑ D W: Drive</span>
-      <span>•</span>
-      <span>← ↓ A S: Brake, Reverse &amp; Nose Down</span>
-      <span>•</span>
-      <span>C: Recalibrate Eye Look</span>
-      <span>•</span>
-      <span>Space: Restart</span>
+    <div id="controlsHint" class="controls-hint hidden"></div>
+
+    <!-- Body control preview (video stays in this page) -->
+    <div id="bodyPanel" class="body-panel hidden">
+      <canvas id="bodyPreview" width="160" height="120" role="img" aria-label="Mirrored camera preview for body control"></canvas>
+      <span id="bodyStatus"></span>
     </div>
 
     <!-- Driving test -->
@@ -76,8 +95,10 @@
       <h2 id="lessonTitle"></h2>
       <p id="lessonText"></p>
       <div class="lesson-keys" aria-hidden="true">
-        <span id="keyBackward" class="key-cap"><b>←</b> Brake</span>
-        <span id="keyForward" class="key-cap"><b>→</b> Drive</span>
+        <span id="keyForward" class="key-cap"><b>↑</b> Drive</span>
+        <span id="keyBackward" class="key-cap"><b>↓</b> Brake</span>
+        <span id="keyLeft" class="key-cap"><b>←</b> Left</span>
+        <span id="keyRight" class="key-cap"><b>→</b> Right</span>
       </div>
       <div class="lesson-progress"><div id="lessonProgress"></div></div>
       <ol id="lessonPips" class="lesson-pips" aria-hidden="true"></ol>
@@ -91,31 +112,51 @@
         <p class="eyebrow">First-Person Off-Road Driving</p>
         <h1 id="startTitle">Terrain Run</h1>
         <p class="modal-desc">
-          Drive across <strong>Sand</strong>, <strong>Snow</strong>, <strong>Mud</strong>, and <strong>Rock</strong>
-          to reach the Goal Flag before running out of fuel, flipping past 150°, or falling into a gap.
+          Four terrains, each with its own trouble: crosswinds on <strong>Sand</strong>, ice on <strong>Snow</strong>,
+          bogs in <strong>Mud</strong>, and falling boulders on <strong>Rock</strong>.
         </p>
 
-        <div class="camera-box">
-          <h2>Eye-Movement Camera Look</h2>
-          <p>
-            Allow access to your laptop camera so the driver's first-person view follows where you look.
-            All video processing stays strictly local in your browser—nothing is recorded or uploaded.
-          </p>
-          <p id="cameraFeedback" class="camera-feedback hidden" role="status"></p>
-        </div>
+        <form id="options" class="options">
+          <fieldset>
+            <legend>Mode</legend>
+            <label><input type="radio" name="game" value="run"><span>Run</span></label>
+            <label><input type="radio" name="game" value="endless"><span>Endless</span></label>
+          </fieldset>
+          <fieldset>
+            <legend>Drive with</legend>
+            <label><input type="radio" name="control" value="keys"><span>Controls</span></label>
+            <label><input type="radio" name="control" value="body"><span>Body</span></label>
+          </fieldset>
+          <fieldset>
+            <legend>Gears</legend>
+            <label><input type="radio" name="gears" value="auto"><span>Auto</span></label>
+            <label><input type="radio" name="gears" value="manual"><span>Manual</span></label>
+          </fieldset>
+        </form>
+        <ul id="optionNote" class="option-note"></ul>
+        <p id="cameraFeedback" class="camera-feedback hidden" role="status"></p>
 
         <div class="modal-actions">
-          <button id="enableCameraBtn" class="btn btn-primary" type="button">Enable Eye-Look Camera</button>
-          <button id="playNoCameraBtn" class="btn btn-secondary" type="button">Play Without Camera</button>
+          <button id="playNoCameraBtn" class="btn btn-primary" type="button">Start</button>
+          <button id="enableCameraBtn" class="btn btn-secondary" type="button">Start With Eye Look</button>
         </div>
+        <p id="eyeLookNote" class="privacy-note">
+          Eye look turns the driver's view where you look. It asks for your camera, and all video stays in your browser.
+        </p>
 
         <p id="startTestNote" class="start-test-note"></p>
         <button id="retakeTestBtn" class="btn btn-small hidden" type="button">Retake the driving test</button>
+      </div>
+    </section>
 
-        <div class="start-controls-summary">
-          <span><strong>→ ↑ D W</strong> Accelerate</span>
-          <span><strong>← ↓ A S</strong> Brake, Reverse &amp; Air Tilt</span>
-          <span><strong>Space</strong> Instant Restart</span>
+    <!-- Pause Menu -->
+    <section id="pauseScreen" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="pauseTitle">
+      <div class="modal-card pause-card">
+        <h2 id="pauseTitle">Paused</h2>
+        <div class="pause-actions">
+          <button id="resumeBtn" class="btn btn-primary" type="button">Resume (P)</button>
+          <button id="pauseRestartBtn" class="btn btn-secondary" type="button">Restart Run</button>
+          <button id="exitBtn" class="btn btn-secondary" type="button">Exit Game</button>
         </div>
       </div>
     </section>
@@ -129,12 +170,15 @@
         <div class="modal-actions">
           <button id="restartBtn" class="btn btn-primary" type="button">Restart (Space)</button>
           <button id="endTestBtn" class="btn btn-secondary" type="button">Driving test</button>
+          <button id="menuBtn" class="btn btn-secondary" type="button">Menu</button>
         </div>
       </div>
     </section>
   </div>
 
   <script src="renderer3d.js"></script>
+  <script src="hazards.js"></script>
+  <script src="body.js"></script>
   <script src="training.js"></script>
   <script src="script.js"></script>
 </body>

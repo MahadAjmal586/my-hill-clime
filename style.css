@@ -61,13 +61,16 @@ body {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  min-width: 110px;
+}
+
+.hud-speed-group {
+  min-width: 84px; /* keeps the row still as digits change */
 }
 
 .hud-fuel-group {
-  min-width: 190px;
-  flex: 1 1 200px;
-  max-width: 280px;
+  min-width: 110px;
+  flex: 1 1 110px;
+  max-width: 200px;
 }
 
 .hud-status-group {
@@ -113,6 +116,10 @@ body {
   border-radius: 999px;
   background: linear-gradient(90deg, #34d399, #fbbf24);
   transition: width 0.12s linear, background-color 0.2s ease;
+}
+
+.health-fill {
+  background: linear-gradient(90deg, #60a5fa, #7dd3fc);
 }
 
 .fuel-bar-fill.low-fuel {
@@ -247,28 +254,6 @@ button.status-pill:disabled {
   color: #cbd5e1;
 }
 
-.camera-box {
-  margin-bottom: 20px;
-  padding: 14px 16px;
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  text-align: left;
-}
-
-.camera-box h2 {
-  margin: 0 0 6px;
-  font-size: 0.98rem;
-  color: #f8fafc;
-}
-
-.camera-box p {
-  margin: 0;
-  font-size: 0.86rem;
-  line-height: 1.45;
-  color: #b7c5d8;
-}
-
 .camera-feedback {
   margin-top: 8px !important;
   color: #fbbf24 !important;
@@ -320,18 +305,6 @@ button.status-pill:disabled {
   border: 1px solid rgba(255, 255, 255, 0.16);
 }
 
-.start-controls-summary {
-  margin-top: 18px;
-  padding-top: 14px;
-  border-top: 1px solid rgba(255, 255, 255, 0.1);
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 14px;
-  font-size: 0.82rem;
-  color: #9eb3cc;
-}
-
 .score-breakdown {
   margin: 16px 0 22px;
   display: grid;
@@ -346,6 +319,125 @@ button.status-pill:disabled {
   justify-content: space-between;
   padding-bottom: 4px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.pause-card {
+  max-width: 320px;
+}
+
+.pause-actions {
+  display: grid;
+  gap: 10px;
+}
+
+/* Start options */
+.options {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+
+.options fieldset {
+  display: flex;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.options legend {
+  padding: 0 0 5px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: #9eb3cc;
+}
+
+.options label {
+  position: relative;
+  flex: 1;
+}
+
+.options input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.options span {
+  display: block;
+  padding: 9px 4px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: #cbd5e1;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.options label:first-of-type span {
+  border-radius: 9px 0 0 9px;
+}
+
+.options label:last-of-type span {
+  border-left: 0;
+  border-radius: 0 9px 9px 0;
+}
+
+.options input:checked + span {
+  color: #0c1420;
+  background: #fbbf24;
+}
+
+.options input:focus-visible + span {
+  outline: 3px solid #fde68a;
+  outline-offset: 2px;
+}
+
+.option-note {
+  margin: 14px 0;
+  padding: 0;
+  list-style: none;
+  text-align: left;
+  font-size: 0.88rem;
+  line-height: 1.5;
+  color: #cbd5e1;
+}
+
+.camera-feedback {
+  font-size: 0.88rem;
+  margin-bottom: 12px;
+}
+
+.privacy-note {
+  margin: 10px 0 0;
+  font-size: 0.8rem;
+  color: #9eb3cc;
+}
+
+.body-panel {
+  position: absolute;
+  top: 160px;
+  right: 16px;
+  width: 162px;
+  overflow: hidden;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: #0c131f;
+  z-index: 21; /* also visible over the start screen while calibrating */
+}
+
+.body-panel canvas {
+  display: block;
+  width: 160px;
+  height: 120px;
+}
+
+.body-panel span {
+  display: block;
+  padding: 4px 8px;
+  font-size: 0.8rem;
+  text-align: center;
 }
 
 .start-test-note {
@@ -441,7 +533,8 @@ button.status-pill:disabled {
 }
 
 .lesson-keys {
-  display: flex;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
   gap: 8px;
   margin: 12px 0;
 }
@@ -580,9 +673,6 @@ button.status-pill:disabled {
     font-size: 1.6rem;
   }
 
-  .camera-box h2 {
-    font-size: 0.98rem;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
