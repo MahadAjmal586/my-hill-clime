@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Terrain Run</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="gameContainer" class="game-container">
+    <canvas id="glCanvas" aria-hidden="true"></canvas>
+    <canvas id="gameCanvas" role="img" aria-label="Terrain Run game canvas"></canvas>
+
+    <!-- Top HUD -->
+    <header id="hud" class="hud hidden">
+      <div class="hud-group hud-fuel-group">
+        <div class="hud-label-row">
+          <span class="hud-label">Fuel</span>
+          <span id="fuelValue" class="hud-value">100%</span>
+        </div>
+        <div class="fuel-bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100" aria-label="Fuel" id="fuelBarTrack">
+          <div id="fuelBarFill" class="fuel-bar-fill"></div>
+        </div>
+      </div>
+
+      <div class="hud-group">
+        <span class="hud-label">Speed</span>
+        <span id="speedValue" class="hud-value">0 km/h</span>
+      </div>
+
+      <div class="hud-group hud-route-group">
+        <div class="hud-label-row">
+          <span class="hud-label">Distance</span>
+          <span id="distanceValue" class="hud-value">0 m / 1000 m</span>
+        </div>
+        <div class="route-track" aria-hidden="true">
+          <div id="routeFill" class="route-fill"></div>
+          <div id="routeMarks"></div>
+        </div>
+      </div>
+
+      <div class="hud-group">
+        <span class="hud-label">Weather</span>
+        <span id="weatherValue" class="hud-value">Clear day</span>
+      </div>
+
+      <div class="hud-group">
+        <span class="hud-label">Score</span>
+        <span id="scoreValue" class="hud-value">0</span>
+      </div>
+
+      <div class="hud-group hud-status-group">
+        <button id="eyeLookStatus" class="status-pill status-off" type="button" title="Toggle eye look" disabled>Eye Look: Off</button>
+        <button id="recalibrateBtn" class="btn btn-small hidden" type="button">Recalibrate (C)</button>
+        <button id="hudRestartBtn" class="btn btn-small" type="button">Restart</button>
+      </div>
+    </header>
+
+    <!-- Controls Hint -->
+    <div id="controlsHint" class="controls-hint hidden">
+      <span>→ ↑ D W: Drive</span>
+      <span>•</span>
+      <span>← ↓ A S: Brake, Reverse &amp; Nose Down</span>
+      <span>•</span>
+      <span>C: Recalibrate Eye Look</span>
+      <span>•</span>
+      <span>Space: Restart</span>
+    </div>
+
+    <!-- Driving test -->
+    <aside id="lessonCard" class="lesson-card hidden" aria-live="polite">
+      <div class="lesson-head">
+        <span id="lessonStep">Lesson 1 of 7</span>
+        <span id="lessonPhase" class="lesson-phase">Watch</span>
+      </div>
+      <h2 id="lessonTitle"></h2>
+      <p id="lessonText"></p>
+      <div class="lesson-keys" aria-hidden="true">
+        <span id="keyBackward" class="key-cap"><b>←</b> Brake</span>
+        <span id="keyForward" class="key-cap"><b>→</b> Drive</span>
+      </div>
+      <div class="lesson-progress"><div id="lessonProgress"></div></div>
+      <ol id="lessonPips" class="lesson-pips" aria-hidden="true"></ol>
+      <p id="lessonFoot" class="lesson-foot"></p>
+    </aside>
+    <div id="lessonBanner" class="lesson-banner hidden" role="status"></div>
+
+    <!-- Start Screen / Camera Permission Modal -->
+    <section id="startScreen" class="overlay" role="dialog" aria-modal="true" aria-labelledby="startTitle">
+      <div class="modal-card">
+        <p class="eyebrow">First-Person Off-Road Driving</p>
+        <h1 id="startTitle">Terrain Run</h1>
+        <p class="modal-desc">
+          Drive across <strong>Sand</strong>, <strong>Snow</strong>, <strong>Mud</strong>, and <strong>Rock</strong>
+          to reach the Goal Flag before running out of fuel, flipping past 150°, or falling into a gap.
+        </p>
+
+        <div class="camera-box">
+          <h2>Eye-Movement Camera Look</h2>
+          <p>
+            Allow access to your laptop camera so the driver's first-person view follows where you look.
+            All video processing stays strictly local in your browser—nothing is recorded or uploaded.
+          </p>
+          <p id="cameraFeedback" class="camera-feedback hidden" role="status"></p>
+        </div>
+
+        <div class="modal-actions">
+          <button id="enableCameraBtn" class="btn btn-primary" type="button">Enable Eye-Look Camera</button>
+          <button id="playNoCameraBtn" class="btn btn-secondary" type="button">Play Without Camera</button>
+        </div>
+
+        <p id="startTestNote" class="start-test-note"></p>
+        <button id="retakeTestBtn" class="btn btn-small hidden" type="button">Retake the driving test</button>
+
+        <div class="start-controls-summary">
+          <span><strong>→ ↑ D W</strong> Accelerate</span>
+          <span><strong>← ↓ A S</strong> Brake, Reverse &amp; Air Tilt</span>
+          <span><strong>Space</strong> Instant Restart</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- End-State Overlay (Victory / Game Over) -->
+    <section id="endScreen" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="endTitle">
+      <div class="modal-card">
+        <p id="endReason" class="eyebrow"></p>
+        <h2 id="endTitle">Game Over</h2>
+        <div id="scoreBreakdown" class="score-breakdown"></div>
+        <div class="modal-actions">
+          <button id="restartBtn" class="btn btn-primary" type="button">Restart (Space)</button>
+          <button id="endTestBtn" class="btn btn-secondary" type="button">Driving test</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script src="renderer3d.js"></script>
+  <script src="training.js"></script>
+  <script src="script.js"></script>
+</body>
+</html>

@@ -1,0 +1,2088 @@
+/**
+ * Terrain Run 3D renderer: plain WebGL2, no libraries.
+ * Loaded before script.js; reads its CONFIG, state, and terrain functions at run time.
+ * World axes: x right, y up, z forward along the course (meters).
+ */
+
+/* ------------------------------------------------------------------ math */
+
+const V3 = {
+  add: (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+  sub: (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]],
+  scale: (a, k) => [a[0] * k, a[1] * k, a[2] * k],
+  dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
+  cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
+  norm: (a) => {
+    const l = Math.hypot(a[0], a[1], a[2]) || 1;
+    return [a[0] / l, a[1] / l, a[2] / l];
+  },
+  mix: (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t],
+};
+
+/** Column-major 4x4 from three basis vectors and a translation. */
+function basisMatrix(x, y, z, t = [0, 0, 0]) {
+  return new Float32Array([x[0], x[1], x[2], 0, y[0], y[1], y[2], 0, z[0], z[1], z[2], 0, t[0], t[1], t[2], 1]);
+}
+
+function multiplyMatrix(a, b) {
+  const out = new Float32Array(16);
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 4; r++) {
+      let sum = 0;
+      for (let k = 0; k < 4; k++) sum += a[k * 4 + r] * b[c * 4 + k];
+      out[c * 4 + r] = sum;
+    }
+  }
+  return out;
+}
+
+/** World-to-camera matrix for an orthonormal camera basis at position p. */
+function viewMatrix(right, up, fwd, p) {
+  return new Float32Array([
+    right[0], up[0], fwd[0], 0,
+    right[1], up[1], fwd[1], 0,
+    right[2], up[2], fwd[2], 0,
+    -V3.dot(right, p), -V3.dot(up, p), -V3.dot(fwd, p), 1,
+  ]);
+}
+
+/** Perspective with +z forward; shift moves the horizon up the screen. */
+function projectionMatrix(fx, fy, shift, near, far) {
+  return new Float32Array([
+    fx, 0, 0, 0,
+    0, fy, 0, 0,
+    0, shift, (far + near) / (far - near), 1,
+    0, 0, (-2 * far * near) / (far - near), 0,
+  ]);
+}
+
+/** sRGB hex or 0-255 triple to linear light. */
+function linearColor(color) {
+  const rgb = typeof color === "string" ? hexToRgb(color) : color;
+  return rgb.map((v) => Math.pow(v / 255, 2.2));
+}
+
+/** Smooth 2D value noise in [0, 1]. */
+function valueNoise(x, y) {
+  const xi = Math.floor(x);
+  const yi = Math.floor(y);
+  const u = smoothstep01(x - xi);
+  const v = smoothstep01(y - yi);
+  const at = (a, b) => hash01(a * 1.37 + b * 57.31);
+  const top = at(xi, yi) * (1 - u) + at(xi + 1, yi) * u;
+  const bottom = at(xi, yi + 1) * (1 - u) + at(xi + 1, yi + 1) * u;
+  return top * (1 - v) + bottom * v;
+}
+
+/* --------------------------------------------------------------- shaders */
+
+const GLSL_HEAD = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2DShadow;
+`;
+
+const GLSL_LIGHT = `
+uniform vec3 uCam, uSunDir, uSunCol, uSkyAmb, uGroundAmb, uFogCol, uHeadDir;
+uniform vec4 uFog;   // x haze density, y mist density, z mist base height, w time
+uniform vec4 uHead;  // xyz position, w power
+uniform float uWet, uShadowOn;
+uniform mat4 uShadowMat;
+uniform sampler2D uNoise;
+uniform sampler2DShadow uShadow;
+
+float shadowAt(vec3 wp) {
+  if (uShadowOn < 0.5) return 1.0;
+  vec3 s = (uShadowMat * vec4(wp, 1.0)).xyz * 0.5 + 0.5;
+  vec2 e = abs(s.xy - 0.5);
+  if (max(e.x, e.y) > 0.49 || s.z > 1.0) return 1.0;
+  s.z -= 0.0016;
+  const float o = 0.0007;
+  float lit = texture(uShadow, s + vec3(o, o, 0.0)) + texture(uShadow, s + vec3(-o, o, 0.0))
+            + texture(uShadow, s + vec3(o, -o, 0.0)) + texture(uShadow, s + vec3(-o, -o, 0.0));
+  return mix(lit * 0.25, 1.0, smoothstep(0.4, 0.49, max(e.x, e.y)));
+}
+
+vec3 shade(vec3 wp, vec3 n, vec3 albedo, float gloss, float spec) {
+  vec3 v = normalize(uCam - wp);
+  float sun = max(dot(n, uSunDir), 0.0) * shadowAt(wp);
+  vec3 ambient = mix(uGroundAmb, uSkyAmb, n.y * 0.5 + 0.5);
+  float power = mix(10.0, 220.0, gloss);
+  float shine = pow(max(dot(n, normalize(v + uSunDir)), 0.0), power) * spec * (1.0 + gloss * 7.0);
+  float rim = pow(1.0 - max(dot(n, v), 0.0), 5.0) * spec;
+  vec3 c = albedo * (ambient + uSunCol * sun) + uSunCol * shine * step(0.001, sun) + uSkyAmb * rim * 1.6;
+  if (uHead.w > 0.01) {
+    vec3 toLamp = uHead.xyz - wp;
+    float dist = length(toLamp);
+    vec3 l = toLamp / dist;
+    float cone = smoothstep(0.86, 0.985, dot(-l, uHeadDir));
+    float beam = uHead.w * cone / (1.0 + dist * dist * 0.0016);
+    float facing = max(dot(n, l), 0.0) * 0.75 + 0.25;
+    float glint = pow(max(dot(n, normalize(v + l)), 0.0), power) * spec * 2.0;
+    c += vec3(1.0, 0.93, 0.78) * beam * (albedo * facing + glint);
+  }
+  return c;
+}
+
+vec3 fogged(vec3 c, vec3 wp) {
+  vec3 d = wp - uCam;
+  float len = max(length(d), 0.001);
+  vec3 dir = d / len;
+  float haze = len * uFog.x;
+  float banks = texture(uNoise, wp.xz * 0.011 + vec2(uFog.w * 0.011, uFog.w * 0.017)).r;
+  float low = exp(-max(wp.y - uFog.z, 0.0) * 0.1);
+  float mist = uFog.y * len * (0.25 + 1.5 * banks) * low;
+  float amount = 1.0 - exp(-haze * haze - mist);
+  float beam = pow(max(dot(dir, uHeadDir), 0.0), 22.0) * uHead.w * min(uFog.y * 70.0, 1.0);
+  float glare = pow(max(dot(dir, uSunDir), 0.0), 10.0);
+  vec3 fog = uFogCol + uSunCol * glare * 0.12 + vec3(1.0, 0.93, 0.8) * beam * 0.055;
+  return mix(c, fog, amount);
+}
+`;
+
+const GLSL_TONE = `
+vec3 tone(vec3 c) {
+  c = clamp(c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
+  return pow(c, vec3(1.0 / 2.2));
+}
+`;
+
+// Shared by props, bridges, pickups, and the cockpit
+const OBJECT_VS = `${GLSL_HEAD}
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec3 aColor;
+layout(location = 3) in vec2 aMat;
+uniform mat4 uViewProj, uModel;
+uniform vec4 uBridge;      // start z, end z, sag, sway
+uniform float uBridgeDrop; // meters the deck has fallen
+out vec3 vPos, vNormal, vColor;
+out vec2 vMat;
+void main() {
+  vec3 p = aPos;
+  if (uBridge.y > uBridge.x) {
+    float arc = sin(3.14159 * clamp((p.z - uBridge.x) / (uBridge.y - uBridge.x), 0.0, 1.0));
+    float loose = fract(sin(floor(p.z * 2.0) * 12.99) * 437.5);
+    p.y -= arc * uBridge.z + uBridgeDrop * (0.7 + loose * 0.6);
+    p.x += arc * uBridge.w + uBridgeDrop * (loose - 0.5) * 0.25;
+  }
+  vec4 world = uModel * vec4(p, 1.0);
+  vPos = world.xyz;
+  vNormal = mat3(uModel) * aNormal;
+  vColor = aColor;
+  vMat = aMat;
+  gl_Position = uViewProj * world;
+}`;
+
+const OBJECT_FS = `${GLSL_HEAD}${GLSL_LIGHT}${GLSL_TONE}
+in vec3 vPos, vNormal, vColor;
+in vec2 vMat; // gloss, glow
+uniform vec3 uTint;
+out vec4 outColor;
+void main() {
+  vec3 albedo = vColor * uTint;
+  float gloss = clamp(vMat.x + uWet * 0.25, 0.0, 1.0);
+  vec3 c = shade(vPos, normalize(vNormal), albedo, gloss, 0.03 + gloss * 0.5);
+  outColor = vec4(tone(fogged(c + albedo * vMat.y, vPos)), 1.0);
+}`;
+
+const DEPTH_FS = `${GLSL_HEAD}
+void main() {}`;
+
+const TERRAIN_VS = `${GLSL_HEAD}
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec3 aColor; // x: 1 on cliff walls, y: depth below the lip
+uniform mat4 uViewProj;
+out vec3 vPos, vNormal;
+out vec2 vWall;
+void main() {
+  vPos = aPos;
+  vNormal = aNormal;
+  vWall = aColor.xy;
+  gl_Position = uViewProj * vec4(aPos, 1.0);
+}`;
+
+const TERRAIN_FS = `${GLSL_HEAD}${GLSL_LIGHT}${GLSL_TONE}
+in vec3 vPos, vNormal;
+in vec2 vWall;
+uniform vec3 uBiomeEnd;
+uniform vec3 uSurface[4];
+uniform vec3 uSubsurface[4];
+out vec4 outColor;
+
+float bump(vec2 p, vec4 w) {
+  vec4 a = texture(uNoise, p * 0.13);
+  vec4 b = texture(uNoise, p * 0.53);
+  float ripple = sin(p.y * 5.5 + a.r * 14.0 + p.x * 0.8) * 0.5 + 0.5;
+  return w.x * (ripple * 0.05 + b.g * 0.05) + w.y * (a.g * 0.22 + b.r * 0.05)
+       + w.z * (a.r * 0.2 + b.g * 0.1) + w.w * (b.r * 0.14 + a.a * 0.2 + a.r * 0.2);
+}
+
+void main() {
+  vec2 p = vPos.xz;
+  vec3 n = normalize(vNormal);
+  float dist = length(vPos - uCam);
+  vec4 big = texture(uNoise, p * 0.017);
+  vec4 mid = texture(uNoise, p * 0.11);
+  vec4 fine = texture(uNoise, p * 0.83);
+
+  // Biome weights with a ragged border
+  float z = vPos.z + (mid.r - 0.5) * 9.0;
+  vec3 past = smoothstep(uBiomeEnd - 2.0, uBiomeEnd + 2.0, vec3(z));
+  vec4 w = vec4(1.0 - past.x, past.x * (1.0 - past.y), past.y * (1.0 - past.z), past.z);
+
+  vec3 surface = uSurface[0] * w.x + uSurface[1] * w.y + uSurface[2] * w.z + uSurface[3] * w.w;
+  vec3 sub = uSubsurface[0] * w.x + uSubsurface[1] * w.y + uSubsurface[2] * w.z + uSubsurface[3] * w.w;
+  float gloss = 0.08;
+  float spec = 0.03;
+  vec3 albedo;
+
+  if (vWall.x > 0.5) {
+    // Cliff strata fading into the dark
+    vec4 rock = texture(uNoise, vec2(vPos.x * 0.06, vPos.y * 0.09));
+    float bands = sin(vPos.y * 2.6 + rock.r * 5.0) * 0.5 + 0.5;
+    albedo = mix(sub, surface, bands * 0.45) * (0.55 + rock.a * 0.6);
+    albedo *= exp(-vWall.y * 0.11);
+    n = normalize(n + vec3(rock.g - 0.5, rock.a - 0.5, 0.0) * 0.7);
+  } else {
+    float x = abs(p.x);
+    float road = 1.0 - smoothstep(4.0, 5.6, x + (mid.g - 0.5) * 1.6);
+    float ruts = exp(-pow((x - 1.0 + (mid.r - 0.5) * 0.25) / 0.3, 2.0)) * road;
+    float steep = smoothstep(0.82, 0.6, n.y);
+
+    albedo = mix(surface, sub, clamp(mid.r * 0.7 + steep * 0.8 - 0.1, 0.0, 1.0));
+    albedo *= 0.78 + big.g * 0.44;
+    albedo *= 0.88 + fine.b * 0.24;
+
+    // Rock cracks, snow blue shadows, mud puddles
+    albedo *= mix(1.0, 0.45 + 0.55 * smoothstep(0.02, 0.2, mid.a), w.w);
+    albedo = mix(albedo, albedo * vec3(0.8, 0.9, 1.08), w.y * mid.g * 0.6);
+    float puddle = smoothstep(0.66, 0.71, mid.g + ruts * 0.1 + uWet * 0.04) * (w.z + w.w * uWet * 0.5);
+
+    // Packed road with tire tread pressed into the ruts
+    albedo = mix(albedo, mix(sub, surface, 0.45) * (0.8 + mid.r * 0.3), road * 0.55 * (1.0 - w.y * 0.5));
+    float tread = step(0.5, fract(p.y * 3.2 + x * 1.6)) * (1.0 - smoothstep(12.0, 34.0, dist));
+    albedo *= 1.0 - ruts * (0.28 + tread * 0.14);
+
+    float relief = (1.0 - smoothstep(25.0, 75.0, dist)) * (1.0 - puddle);
+    if (relief > 0.01) {
+      const float e = 0.12;
+      float h = bump(p, w);
+      vec2 grad = vec2(bump(p + vec2(e, 0.0), w) - h, bump(p + vec2(0.0, e), w) - h) / e;
+      n = normalize(n - vec3(grad.x, 0.0, grad.y) * relief * 1.1);
+    }
+
+    gloss = mix(gloss, 0.35, w.y);
+    spec = mix(spec, 0.12, w.y);
+    gloss = mix(gloss, 0.5, w.z);
+    spec = mix(spec, 0.2, w.z);
+    gloss = mix(gloss, 0.75, uWet * 0.7);
+    spec = mix(spec, 0.3, uWet * 0.6);
+    albedo *= 1.0 - uWet * 0.3;
+
+    if (puddle > 0.01) {
+      // Standing water: flat, dark, mirrors the sky, ringed by rain
+      vec2 cell = p * 2.2;
+      vec2 id = floor(cell);
+      float rnd = fract(sin(dot(id, vec2(12.9, 78.2))) * 43758.5);
+      float age = fract(uFog.w * 1.4 + rnd);
+      float r = length(fract(cell) - 0.5);
+      float ring = sin((r - age * 0.5) * 40.0) * exp(-abs(r - age * 0.5) * 22.0) * (1.0 - age) * uWet;
+      vec3 flatN = normalize(vec3(ring * 0.5, 1.0, ring * 0.5));
+      n = normalize(mix(n, flatN, puddle));
+      albedo = mix(albedo, sub * 0.22, puddle);
+      gloss = mix(gloss, 0.95, puddle);
+      spec = mix(spec, 0.5, puddle);
+      vec3 v = normalize(uCam - vPos);
+      float fres = 0.08 + 0.92 * pow(1.0 - max(dot(n, v), 0.0), 4.0);
+      albedo += uFogCol * fres * puddle * 0.45 / max(uSkyAmb.g + uSunCol.g * 0.4, 0.2);
+    }
+
+    // Snow sparkle
+    float glitter = step(0.93, texture(uNoise, p * 2.9 + uCam.xz * 0.003).b) * w.y;
+    albedo += glitter * 0.7 * (1.0 - smoothstep(4.0, 26.0, dist));
+  }
+
+  vec3 c = shade(vPos, n, albedo, gloss, spec);
+  outColor = vec4(tone(fogged(c, vPos)), 1.0);
+}`;
+
+const FULLSCREEN_VS = `${GLSL_HEAD}
+out vec2 vNdc;
+void main() {
+  vNdc = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2.0 - 1.0;
+  gl_Position = vec4(vNdc, 1.0, 1.0);
+}`;
+
+const SKY_FS = `${GLSL_HEAD}${GLSL_TONE}
+in vec2 vNdc;
+uniform vec3 uRight, uUp, uFwd, uTop, uFogCol, uSunDir, uSunCol, uHeadDir;
+uniform vec3 uLens; // fx, fy, horizon shift
+uniform vec4 uSky;  // cloud, night, mist, time
+uniform float uHeadPower;
+uniform sampler2D uNoise;
+out vec4 outColor;
+
+float ridge(float a, float row, float scale) {
+  return texture(uNoise, vec2(a * scale, row)).r;
+}
+
+void main() {
+  vec3 dir = normalize(uRight * (vNdc.x / uLens.x) + uUp * ((vNdc.y - uLens.z) / uLens.y) + uFwd);
+  float y = max(dir.y, 0.0);
+  vec3 col = mix(uFogCol, uTop, pow(smoothstep(0.0, 0.75, y), 0.62));
+  float toSun = max(dot(dir, uSunDir), 0.0);
+  float night = uSky.y;
+  float clear = 1.0 - uSky.x * 0.85;
+
+  // Stars and moon after dark, sun before
+  if (night > 0.3) {
+    vec2 s = dir.xz / (dir.y + 0.35);
+    float star = texture(uNoise, s * 1.7).b * texture(uNoise, s * 2.3 + 0.37).b;
+    col += vec3(0.8, 0.9, 1.0) * smoothstep(0.72, 0.9, star) * (night - 0.3) * clear * smoothstep(0.05, 0.4, y);
+  }
+  float disc = smoothstep(0.9993, 0.9996, toSun);
+  vec3 moon = vec3(0.85, 0.9, 1.0) * (0.65 + 0.5 * texture(uNoise, dir.xy * 9.0).r);
+  col += mix(uSunCol * 5.0, moon, smoothstep(0.6, 0.9, night)) * disc * clear;
+  col += uSunCol * (pow(toSun, 350.0) * 0.5 + pow(toSun, 24.0) * 0.16) * clear;
+
+  // Two drifting cloud layers, lit toward the sun
+  vec2 cp = dir.xz / (dir.y + 0.12);
+  vec2 drift = vec2(uSky.w * 0.004, uSky.w * 0.002);
+  float puff = texture(uNoise, cp * 0.055 + drift).r * 0.65 + texture(uNoise, cp * 0.19 + drift * 2.0).g * 0.35;
+  float cover = smoothstep(0.66 - uSky.x * 0.4, 0.86 - uSky.x * 0.24, puff) * smoothstep(0.01, 0.2, y);
+  vec3 cloudCol = mix(uFogCol * 0.75, uFogCol * 1.15 + uSunCol * (0.07 + 0.2 * pow(toSun, 5.0)), puff);
+  col = mix(col, cloudCol, cover * 0.85);
+
+  // Layered mountain silhouettes
+  float a = atan(dir.x, dir.z);
+  float far = 0.035 + ridge(a, 0.21, 0.35) * 0.15;
+  float near = 0.005 + ridge(a, 0.63, 0.6) * 0.12;
+  vec3 stone = uTop * 0.3 + uFogCol * 0.12;
+  col = mix(col, mix(stone, uFogCol, 0.62), smoothstep(far + 0.002, far - 0.002, dir.y));
+  col = mix(col, mix(stone, uFogCol, 0.4), smoothstep(near + 0.002, near - 0.002, dir.y));
+
+  // Haze and mist swallow the horizon, and headlights light the mist
+  float veil = exp(-y * mix(16.0, 3.2, uSky.z));
+  float beam = pow(max(dot(dir, uHeadDir), 0.0), 22.0) * uHeadPower * uSky.z;
+  col = mix(col, uFogCol + vec3(1.0, 0.93, 0.8) * beam * 0.055, veil);
+  outColor = vec4(tone(col), 1.0);
+}`;
+
+// Rain, snow, and wind streaks: instanced quads wrapped in a box around the camera
+const PRECIP_VS = `${GLSL_HEAD}
+layout(location = 0) in vec4 aSeed;
+uniform mat4 uViewProj;
+uniform vec3 uCam, uFwd, uBox, uShift, uVel; // uVel: streak relative to the camera
+uniform vec3 uShape; // width, streak seconds, sway
+uniform float uTime;
+out vec2 vUv;
+out float vFade;
+void main() {
+  vec3 center = uCam + uFwd * uBox.z * 0.38;
+  vec3 p = aSeed.xyz * uBox + uShift * (0.8 + 0.4 * aSeed.w);
+  p.x += sin(uTime * 1.3 + aSeed.w * 40.0) * uShape.z;
+  p = mod(p - center, uBox) - uBox * 0.5 + center;
+  vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1)) * 2.0 - 1.0;
+  vec3 streak = uVel * uShape.y * 0.5;
+  vec3 view = normalize(p - uCam);
+  float len = length(streak);
+  vec3 along = len > uShape.x ? streak : normalize(cross(view, vec3(1.0, 0.0, 0.0))) * uShape.x;
+  vec3 side = normalize(cross(view, along)) * uShape.x * (0.6 + 0.8 * aSeed.w);
+  vec3 world = p + along * corner.y + side * corner.x;
+  float d = length(p - uCam);
+  vFade = smoothstep(1.6, 3.5, d) * (1.0 - smoothstep(uBox.z * 0.5, uBox.z * 0.8, d));
+  vUv = corner;
+  gl_Position = uViewProj * vec4(world, 1.0);
+}`;
+
+const PRECIP_FS = `${GLSL_HEAD}
+in vec2 vUv;
+in float vFade;
+uniform vec4 uColor;
+out vec4 outColor;
+void main() {
+  float a = (1.0 - vUv.x * vUv.x) * (1.0 - vUv.y * vUv.y);
+  outColor = vec4(uColor.rgb, uColor.a * a * vFade);
+}`;
+
+// Tire spray and drifting fog wisps
+const SPRITE_VS = `${GLSL_HEAD}
+layout(location = 0) in vec4 aCenter; // xyz, radius
+layout(location = 1) in vec4 aTint;
+uniform mat4 uViewProj;
+uniform vec3 uRight, uUp;
+out vec2 vUv;
+out vec4 vTint;
+out vec3 vPos;
+void main() {
+  vUv = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1)) * 2.0 - 1.0;
+  vTint = aTint;
+  vPos = aCenter.xyz + (uRight * vUv.x + uUp * vUv.y) * aCenter.w;
+  gl_Position = uViewProj * vec4(vPos, 1.0);
+}`;
+
+const SPRITE_FS = `${GLSL_HEAD}${GLSL_TONE}
+in vec2 vUv;
+in vec4 vTint;
+in vec3 vPos;
+uniform sampler2D uNoise;
+uniform vec3 uLight;
+uniform vec4 uHead;
+uniform vec3 uHeadDir;
+out vec4 outColor;
+void main() {
+  float soft = max(0.0, 1.0 - dot(vUv, vUv));
+  float puff = texture(uNoise, vUv * 0.16 + vPos.xz * 0.02).r;
+  vec3 toLamp = vPos - uHead.xyz;
+  float beam = pow(max(dot(normalize(toLamp), uHeadDir), 0.0), 14.0) * uHead.w / (1.0 + dot(toLamp, toLamp) * 0.004);
+  vec3 c = vTint.rgb * (uLight + vec3(1.0, 0.93, 0.8) * beam * 0.45);
+  outColor = vec4(tone(c), vTint.a * soft * smoothstep(0.2, 0.75, puff));
+}`;
+
+// World seen through the windshield: water drops, wipers, glow, speed vignette
+const GLASS_FS = `${GLSL_HEAD}
+in vec2 vNdc;
+uniform sampler2D uScene;
+uniform vec3 uRight, uUp, uFwd; // camera basis in cockpit space
+uniform vec3 uLens;
+uniform vec4 uGlass; // rain, time, speed ratio, aspect
+uniform vec2 uWiper; // phase, rate
+out vec4 outColor;
+
+vec3 hash3(vec2 p) {
+  vec3 q = vec3(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)), dot(p, vec2(419.2, 371.9)));
+  return fract(sin(q) * 43758.5453);
+}
+
+// Returns a lens offset in xy and coverage in z
+vec3 beads(vec2 g, float cells, float amount, float t) {
+  vec2 q = g * cells;
+  vec2 id = floor(q);
+  vec3 r = hash3(id);
+  vec2 d = fract(q) - 0.5 - (r.xy - 0.5) * 0.55;
+  d.y *= 0.85;
+  float life = fract(r.z * 7.0 + t * 0.09);
+  float size = (0.1 + 0.24 * r.z) * smoothstep(0.0, 0.08, life) * smoothstep(1.0, 0.75, life);
+  float on = step(fract(r.x * 5.3 + r.y), amount);
+  float m = smoothstep(size, size * 0.55, length(d)) * on;
+  return vec3(d / max(size, 0.02) * m, m);
+}
+
+vec3 runners(vec2 g, float amount, float t) {
+  vec2 q = g * vec2(16.0, 3.4);
+  float col = floor(q.x);
+  vec3 c = hash3(vec2(col, 3.0));
+  q.y += t * (0.35 + c.x * 0.5) + c.y * 9.0;
+  vec2 id = vec2(col, floor(q.y));
+  vec3 r = hash3(id + 17.0);
+  vec2 f = vec2(fract(q.x) - 0.5, fract(q.y));
+  float wobble = (r.x - 0.5) * 0.4 + sin(g.y * 34.0 + r.y * 20.0) * 0.07;
+  float on = step(r.z, amount * 0.75);
+  vec2 d = vec2(f.x - wobble, (f.y - 0.2) * 4.7);
+  float head = smoothstep(0.24, 0.13, length(d)) * on;
+  float trail = smoothstep(0.11, 0.04, abs(f.x - wobble)) * smoothstep(0.2, 0.3, f.y) * smoothstep(0.95, 0.35, f.y) * on;
+  return vec3(d / 0.24 * head + vec2((f.x - wobble) / 0.11 * trail * 0.5, 0.0), max(head, trail * 0.6));
+}
+
+float sinceWiped(vec2 g, vec2 pivot) {
+  vec2 d = g - pivot;
+  float r = length(d);
+  float s = (atan(d.y, d.x) - 0.1) / 1.85; // same sweep as the wiper meshes
+  if (r < 0.05 || r > 0.46 || s < 0.0 || s > 1.0) return 9.0;
+  float pass = acos(1.0 - 2.0 * s);
+  return min(mod(uWiper.x - pass, 6.28318), mod(uWiper.x + pass, 6.28318)) / uWiper.y;
+}
+
+void main() {
+  vec2 uv = vNdc * 0.5 + 0.5;
+  float rain = uGlass.x;
+  vec2 shift = vec2(0.0);
+  float wet = 0.0;
+  float mistLod = 0.0;
+
+  if (rain > 0.01) {
+    vec3 dir = uRight * (vNdc.x / uLens.x) + uUp * ((vNdc.y - uLens.z) / uLens.y) + uFwd;
+    vec2 g = dir.xy * (1.15 - 0.28 * 0.3226) / max(dir.z + 0.3226 * dir.y, 0.05);
+    float since = min(sinceWiped(g, vec2(0.02, -0.26)), sinceWiped(g, vec2(0.66, -0.26)));
+    float regrow = smoothstep(0.05, 1.3, since);
+    float amount = rain * regrow;
+    vec3 a = beads(g, 34.0, amount * 0.75, uGlass.y);
+    vec3 b = beads(g + 3.7, 19.0, amount * 0.6, uGlass.y * 0.8);
+    vec3 c = runners(g, amount, uGlass.y);
+    shift = a.xy * 0.018 + b.xy * 0.03 + c.xy * 0.03;
+    wet = max(max(a.z, b.z), c.z);
+    mistLod = rain * regrow * 2.2 * (1.0 - wet);
+  }
+
+  vec3 col = textureLod(uScene, clamp(uv - shift * vec2(1.0 / uGlass.w, 1.0) * 2.2, 0.002, 0.998), mistLod).rgb;
+  if (wet > 0.0) {
+    float lit = dot(normalize(vec3(shift * 60.0, 1.0)), normalize(vec3(-0.4, 0.75, 0.5)));
+    col = col * (0.82 + 0.3 * lit) + pow(max(lit, 0.0), 24.0) * 0.3 * wet * (0.2 + col);
+  }
+
+  // Soft glow around bright areas
+  vec3 glow = textureLod(uScene, uv, 4.0).rgb * 0.6 + textureLod(uScene, uv, 5.5).rgb * 0.4;
+  col += max(glow - 0.55, 0.0) * 0.4;
+
+  vec2 v = vNdc * vec2(0.9, 0.8);
+  col *= 1.0 - smoothstep(0.45, 1.5, length(v)) * (0.25 + uGlass.z * 0.5);
+  outColor = vec4(col, 1.0);
+}`;
+
+const SCREEN_VS = `${GLSL_HEAD}
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec2 aUv;
+uniform mat4 uViewProj, uModel;
+out vec2 vUv;
+void main() {
+  vUv = aUv;
+  gl_Position = uViewProj * uModel * vec4(aPos, 1.0);
+}`;
+
+const SCREEN_FS = `${GLSL_HEAD}
+in vec2 vUv;
+uniform sampler2D uImage;
+out vec4 outColor;
+void main() {
+  vec3 c = texture(uImage, vUv).rgb;
+  float sheen = smoothstep(0.35, 0.0, abs(vUv.x * 0.6 + vUv.y - 0.5)) * 0.018;
+  outColor = vec4(c + sheen, 1.0);
+}`;
+
+/* ---------------------------------------------------------- mesh building */
+
+/** Collects triangles as [position, normal, linear color, gloss, glow]. */
+class MeshBuilder {
+  constructor() {
+    this.data = [];
+    this.transform = null; // optional (point) => point
+  }
+
+  vertex(p, n, c, gloss, glow) {
+    this.data.push(p[0], p[1], p[2], n[0], n[1], n[2], c[0], c[1], c[2], gloss, glow);
+  }
+
+  tri(a, b, c, color, { gloss = 0.1, glow = 0, normals = null, outward = null } = {}) {
+    const col = typeof color === "string" ? linearColor(color) : color;
+    const pts = this.transform ? [a, b, c].map(this.transform) : [a, b, c];
+    let face = V3.norm(V3.cross(V3.sub(pts[1], pts[0]), V3.sub(pts[2], pts[0])));
+    if (outward) {
+      const from = this.transform ? this.transform(outward) : outward;
+      if (V3.dot(face, V3.sub(pts[0], from)) < 0) face = V3.scale(face, -1);
+    }
+    pts.forEach((p, i) => this.vertex(p, normals ? normals[i] : face, col, gloss, glow));
+  }
+
+  /** outward: a point behind the surface, used to orient the normal. */
+  quad(a, b, c, d, color, opts) {
+    this.tri(a, b, c, color, opts);
+    this.tri(a, c, d, color, opts);
+  }
+
+  box(center, size, color, opts = {}) {
+    const [x, y, z] = center;
+    const [hx, hy, hz] = size.map((v) => v / 2);
+    const corner = (i) => [x + (i & 1 ? hx : -hx), y + (i & 2 ? hy : -hy), z + (i & 4 ? hz : -hz)];
+    for (const f of [[0, 1, 3, 2], [4, 5, 7, 6], [0, 1, 5, 4], [2, 3, 7, 6], [0, 2, 6, 4], [1, 3, 7, 5]]) {
+      this.quad(corner(f[0]), corner(f[1]), corner(f[2]), corner(f[3]), color, { ...opts, outward: center });
+    }
+  }
+
+  /** Tapered cylinder between two points with smooth sides. */
+  tube(p0, p1, r0, r1, color, { sides = 8, gloss = 0.1, glow = 0, cap = true } = {}) {
+    const axis = V3.norm(V3.sub(p1, p0));
+    const u = V3.norm(V3.cross(axis, Math.abs(axis[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0]));
+    const v = V3.cross(axis, u);
+    const dir = (i) => {
+      const a = (i / sides) * Math.PI * 2;
+      return V3.add(V3.scale(u, Math.cos(a)), V3.scale(v, Math.sin(a)));
+    };
+    for (let i = 0; i < sides; i++) {
+      const d0 = dir(i);
+      const d1 = dir(i + 1);
+      const a = V3.add(p0, V3.scale(d0, r0));
+      const b = V3.add(p0, V3.scale(d1, r0));
+      const c = V3.add(p1, V3.scale(d1, r1));
+      const d = V3.add(p1, V3.scale(d0, r1));
+      this.tri(a, b, c, color, { gloss, glow, normals: [d0, d1, d1] });
+      this.tri(a, c, d, color, { gloss, glow, normals: [d0, d1, d0] });
+      if (cap) {
+        this.tri(p0, a, b, color, { gloss, glow, outward: p1 });
+        this.tri(p1, d, c, color, { gloss, glow, outward: p0 });
+      }
+    }
+  }
+
+  /** Faceted boulder: a distorted octahedron split twice. */
+  boulder(center, radii, seed, colorAt, gloss = 0.12) {
+    const faces = [];
+    const axes = [[1, 0, 0], [0, 0, 1], [-1, 0, 0], [0, 0, -1]];
+    for (let i = 0; i < 4; i++) {
+      faces.push([[0, 1, 0], axes[i], axes[(i + 1) % 4]], [[0, -1, 0], axes[i], axes[(i + 1) % 4]]);
+    }
+    const split = (list) => list.flatMap(([a, b, c]) => {
+      const ab = V3.norm(V3.add(a, b));
+      const bc = V3.norm(V3.add(b, c));
+      const ca = V3.norm(V3.add(c, a));
+      return [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]];
+    });
+    const place = (d) => {
+      const k = 0.72 + 0.5 * hash01(seed + Math.round(d[0] * 9) * 3.1 + Math.round(d[1] * 9) * 7.7 + Math.round(d[2] * 9) * 13.3);
+      return [center[0] + d[0] * radii[0] * k, center[1] + d[1] * radii[1] * k, center[2] + d[2] * radii[2] * k];
+    };
+    for (const f of split(split(faces))) {
+      const mid = V3.norm(V3.add(V3.add(f[0], f[1]), f[2]));
+      this.tri(place(f[0]), place(f[1]), place(f[2]), colorAt(mid), { gloss, outward: center });
+    }
+  }
+
+  /** Smooth surface from fn(u, v) => point over the unit square; up orients the normals. */
+  surface(fn, nu, nv, color, up, opts = {}) {
+    const e = 1e-3;
+    const normal = (u, v) => {
+      const n = V3.norm(V3.cross(V3.sub(fn(u + e, v), fn(u - e, v)), V3.sub(fn(u, v + e), fn(u, v - e))));
+      return V3.dot(n, up) < 0 ? V3.scale(n, -1) : n;
+    };
+    for (let i = 0; i < nu; i++) {
+      for (let j = 0; j < nv; j++) {
+        const at = [[i, j], [i + 1, j], [i + 1, j + 1], [i, j + 1]].map(([a, b]) => [a / nu, b / nv]);
+        const p = at.map(([u, v]) => fn(u, v));
+        const n = at.map(([u, v]) => normal(u, v));
+        this.tri(p[0], p[1], p[2], color, { ...opts, normals: [n[0], n[1], n[2]] });
+        this.tri(p[0], p[2], p[3], color, { ...opts, normals: [n[0], n[2], n[3]] });
+      }
+    }
+  }
+}
+
+/**
+ * Turn a signed distance function into a smooth mesh (naive surface nets).
+ */
+function addSdfMesh(mesh, sdf, min, max, step, colorAt, mapPoint, mapNormal, gloss) {
+  const n = [0, 1, 2].map((i) => Math.ceil((max[i] - min[i]) / step) + 1);
+  const at = (x, y, z) => x + n[0] * (y + n[1] * z);
+  const pos = (x, y, z) => [min[0] + x * step, min[1] + y * step, min[2] + z * step];
+  const field = new Float32Array(n[0] * n[1] * n[2]);
+  for (let z = 0; z < n[2]; z++) {
+    for (let y = 0; y < n[1]; y++) {
+      for (let x = 0; x < n[0]; x++) field[at(x, y, z)] = sdf(pos(x, y, z));
+    }
+  }
+  const cells = new Map();
+  const cellVertex = (x, y, z) => {
+    const key = at(x, y, z);
+    if (cells.has(key)) return cells.get(key);
+    let sum = [0, 0, 0];
+    let count = 0;
+    for (let i = 0; i < 8; i++) {
+      for (const axis of [1, 2, 4]) {
+        if (i & axis) continue;
+        const a = [x + (i & 1), y + ((i >> 1) & 1), z + ((i >> 2) & 1)];
+        const j = i | axis;
+        const b = [x + (j & 1), y + ((j >> 1) & 1), z + ((j >> 2) & 1)];
+        const fa = field[at(...a)];
+        const fb = field[at(...b)];
+        if (fa < 0 !== fb < 0) {
+          sum = V3.add(sum, V3.mix(pos(...a), pos(...b), fa / (fa - fb)));
+          count++;
+        }
+      }
+    }
+    const p = V3.scale(sum, 1 / Math.max(1, count));
+    const e = step * 0.5;
+    const normal = V3.norm([
+      sdf([p[0] + e, p[1], p[2]]) - sdf([p[0] - e, p[1], p[2]]),
+      sdf([p[0], p[1] + e, p[2]]) - sdf([p[0], p[1] - e, p[2]]),
+      sdf([p[0], p[1], p[2] + e]) - sdf([p[0], p[1], p[2] - e]),
+    ]);
+    const vertex = { p: mapPoint(p), n: mapNormal(normal), c: colorAt(p, normal) };
+    cells.set(key, vertex);
+    return vertex;
+  };
+  const emit = (...v) => {
+    for (const i of [0, 1, 2, 0, 2, 3]) mesh.vertex(v[i].p, v[i].n, v[i].c, gloss, 0);
+  };
+  for (let z = 1; z < n[2] - 1; z++) {
+    for (let y = 1; y < n[1] - 1; y++) {
+      for (let x = 1; x < n[0] - 1; x++) {
+        const inside = field[at(x, y, z)] < 0;
+        if (inside !== field[at(x + 1, y, z)] < 0) {
+          emit(cellVertex(x, y - 1, z - 1), cellVertex(x, y, z - 1), cellVertex(x, y, z), cellVertex(x, y - 1, z));
+        }
+        if (inside !== field[at(x, y + 1, z)] < 0) {
+          emit(cellVertex(x - 1, y, z - 1), cellVertex(x, y, z - 1), cellVertex(x, y, z), cellVertex(x - 1, y, z));
+        }
+        if (inside !== field[at(x, y, z + 1)] < 0) {
+          emit(cellVertex(x - 1, y - 1, z), cellVertex(x, y - 1, z), cellVertex(x, y, z), cellVertex(x - 1, y, z));
+        }
+      }
+    }
+  }
+}
+
+/* ---------------------------------------------------------- world content */
+
+const HILL_HEIGHT = { sand: 10, snow: 14, mud: 6, rock: 24 };
+
+/** Ground height including the hills on either side of the road. */
+function terrainHeight(x, z) {
+  const base = getBaseTerrainY(z);
+  const d = Math.abs(x) - 5.2;
+  if (d <= 0) return base;
+  const here = HILL_HEIGHT[getBiomeAt(z - 12).id];
+  const next = HILL_HEIGHT[getBiomeAt(z + 12).id];
+  const biome = getBiomeAt(z);
+  const blend = here === next ? 0 : smoothstep01((z - (getBiomeAt(z - 12).endM - 12)) / 24);
+  const height = here + (next - here) * blend;
+  const rolling = valueNoise(x * 0.04 + 40, z * 0.034) * 1.2 + valueNoise(x * 0.11 + 9, z * 0.1) * 0.35 - 0.38;
+  const craggy = biome.id === "rock" ? Math.abs(valueNoise(x * 0.16, z * 0.15) - 0.5) * 7 : 0;
+  const small = (valueNoise(x * 0.45, z * 0.45) - 0.45) * 0.8 * smoothstep01(d / 3);
+  return base + small + (rolling * height + craggy) * smoothstep01(d / 36);
+}
+
+const SIDE_COLUMNS = [1.2, 2.6, 4, 5.2, 6.2, 7.4, 9, 11, 14, 18, 23, 29, 37, 48, 64, 88, 125, 180];
+const TERRAIN_COLUMNS = [...SIDE_COLUMNS.map((x) => -x).reverse(), 0, ...SIDE_COLUMNS];
+const WALL_DEPTHS = [0, 0.7, 1.6, 3, 5, 8, 12, 18, 27, 45];
+
+/** Cliff edges wander off the straight lip once they leave the road. */
+function cliffJag(x, seed) {
+  const d = Math.abs(x) - 7;
+  return d <= 0 ? 0 : (valueNoise(x * 0.16, seed) - 0.35) * 3.4 * smoothstep01(d / 5);
+}
+
+/** Append a grid of points (rows x columns) with smooth normals facing `toward`. */
+function addTerrainGrid(data, rows, kindAt, toward) {
+  const last = rows.length - 1;
+  const cols = rows[0].length;
+  const normals = rows.map((row, i) => row.map((_, j) => {
+    const dv = V3.sub(rows[Math.min(last, i + 1)][j], rows[Math.max(0, i - 1)][j]);
+    const du = V3.sub(row[Math.min(cols - 1, j + 1)], row[Math.max(0, j - 1)]);
+    const n = V3.norm(V3.cross(dv, du));
+    return V3.dot(n, toward) < 0 ? V3.scale(n, -1) : n;
+  }));
+  for (let i = 0; i < last; i++) {
+    for (let j = 0; j < cols - 1; j++) {
+      for (const [a, b] of [[i, j], [i + 1, j], [i + 1, j + 1], [i, j], [i + 1, j + 1], [i, j + 1]]) {
+        const p = rows[a][b];
+        const n = normals[a][b];
+        const kind = kindAt(a);
+        data.push(p[0], p[1], p[2], n[0], n[1], n[2], kind[0], kind[1], 0, 0, 0);
+      }
+    }
+  }
+}
+
+/** Ground, cliff walls, and chasm floor between z0 and z1. */
+function buildTerrainChunk(holes, z0, z1) {
+  const data = [];
+  const step = CONFIG.RENDER3D.ROW_STEP_M;
+  const edgeShift = (x, z) => {
+    for (const hole of holes) {
+      const before = hole.startM - z;
+      const after = z - hole.endM;
+      if (before >= 0 && before < 6) return cliffJag(x, hole.startM) * (1 - before / 6);
+      if (after >= 0 && after < 6) return -cliffJag(x, hole.endM) * (1 - after / 6);
+    }
+    return 0;
+  };
+  const pointAt = (x, z) => [x, terrainHeight(x, z), z + edgeShift(x, z)];
+
+  // Solid stretches of this chunk, split at holes
+  let start = z0;
+  const spans = [];
+  for (const hole of holes) {
+    if (hole.endM <= z0 || hole.startM >= z1) continue;
+    if (hole.startM > start) spans.push([start, hole.startM]);
+    start = hole.endM;
+  }
+  if (start < z1) spans.push([start, z1]);
+  for (const [a, b] of spans) {
+    const count = Math.max(1, Math.ceil((b - a) / step));
+    const rows = [];
+    for (let i = 0; i <= count; i++) {
+      const z = a + ((b - a) * i) / count;
+      rows.push(TERRAIN_COLUMNS.map((x) => pointAt(x, z)));
+    }
+    addTerrainGrid(data, rows, () => [0, 0], [0, 1, 0]);
+  }
+
+  for (const hole of holes) {
+    for (const [z, facing] of [[hole.startM, 1], [hole.endM, -1]]) {
+      if (z < z0 || z >= z1) continue;
+      const rows = WALL_DEPTHS.map((depth) => TERRAIN_COLUMNS.map((x) => {
+        const top = pointAt(x, z);
+        // Undercut, so a falling jeep's camera never ends up inside the rock
+        const bulge = -valueNoise(x * 0.35 + z, depth * 0.4) * Math.min(1.6, depth) - Math.min(2, depth * 0.4);
+        return [top[0], top[1] - depth, top[2] + bulge * facing];
+      }));
+      addTerrainGrid(data, rows, (i) => [1, WALL_DEPTHS[i]], [0, 0, facing]);
+    }
+    if (hole.startM >= z0 && hole.startM < z1) {
+      const floorY = getBaseTerrainY(hole.startM) - 38;
+      const rows = [hole.startM - 8, hole.endM + 8].map((z) => TERRAIN_COLUMNS.map((x) => [x, floorY, z]));
+      addTerrainGrid(data, rows, () => [1, 24], [0, 1, 0]);
+    }
+  }
+  return data;
+}
+
+function addCactus(mesh, x, y, z, seed) {
+  const h = 2.2 + hash01(seed) * 2.4;
+  const green = hash01(seed + 1) > 0.5 ? "#4f7a43" : "#5d8549";
+  const opts = { sides: 9, gloss: 0.12, cap: false };
+  mesh.tube([x, y - 0.3, z], [x, y + h, z], 0.27, 0.22, green, opts);
+  mesh.tube([x, y + h, z], [x, y + h + 0.2, z], 0.22, 0.04, green, opts);
+  for (const side of [-1, 1]) {
+    if (hash01(seed + side * 3) < 0.25) continue;
+    const at = y + h * (0.35 + hash01(seed + side * 5) * 0.25);
+    const reach = x + side * 0.75;
+    const tip = at + 0.7 + hash01(seed + side) * 0.8;
+    mesh.tube([x, at, z], [reach, at + 0.12, z], 0.15, 0.15, green, opts);
+    mesh.tube([reach, at, z], [reach, tip, z], 0.16, 0.13, green, opts);
+    mesh.tube([reach, tip, z], [reach, tip + 0.13, z], 0.13, 0.02, green, opts);
+  }
+}
+
+function addPine(mesh, x, y, z, seed, snowy) {
+  const h = 4 + hash01(seed) * 5;
+  mesh.tube([x, y - 0.4, z], [x, y + h * 0.3, z], h * 0.035, h * 0.03, "#4a3524", { sides: 6, cap: false });
+  for (let i = 0; i < 4; i++) {
+    const base = y + h * (0.16 + i * 0.2);
+    const r = h * (0.24 - i * 0.047);
+    const lean = (hash01(seed + i) - 0.5) * 0.1;
+    mesh.tube([x + lean, base, z], [x, base + h * 0.3, z], r, 0.02, "#24463a", { sides: 8, cap: false });
+    if (snowy) {
+      mesh.tube([x + lean, base + h * 0.075, z], [x, base + h * 0.315, z], r * 0.78, 0.02, "#eef6fc", { sides: 8, cap: false, gloss: 0.3 });
+    }
+  }
+}
+
+function addDeadTree(mesh, x, y, z, seed) {
+  const bark = "#463527";
+  const h = 3 + hash01(seed) * 3;
+  const lean = (hash01(seed + 1) - 0.5) * 1.2;
+  const top = [x + lean, y + h, z];
+  mesh.tube([x, y - 0.4, z], top, 0.24, 0.07, bark, { sides: 7, cap: false });
+  for (let i = 0; i < 4; i++) {
+    const t = 0.45 + i * 0.14;
+    const a = hash01(seed + i * 4) * Math.PI * 2;
+    const from = [x + lean * t, y + h * t, z];
+    const len = 0.8 + hash01(seed + i) * 1.1;
+    mesh.tube(from, [from[0] + Math.cos(a) * len, from[1] + len * 0.7, from[2] + Math.sin(a) * len], 0.07, 0.015, bark, { sides: 5, cap: false });
+  }
+}
+
+function addGrassTuft(mesh, x, y, z, seed, color) {
+  for (let i = 0; i < 6; i++) {
+    const a = hash01(seed + i) * Math.PI * 2;
+    const h = 0.4 + hash01(seed + i * 2) * 0.6;
+    const r = 0.25 + hash01(seed + i * 3) * 0.25;
+    const side = [Math.sin(a) * 0.05, 0, -Math.cos(a) * 0.05];
+    const foot = [x + Math.cos(a) * 0.08, y - 0.05, z + Math.sin(a) * 0.08];
+    mesh.tri(V3.add(foot, side), V3.sub(foot, side), [x + Math.cos(a) * r, y + h, z + Math.sin(a) * r], color, {
+      normals: [[0, 1, 0], [0, 1, 0], [0, 1, 0]],
+    });
+  }
+}
+
+/** Roadside scenery for one chunk, seeded by position so it never changes between runs. */
+function addScenery(mesh, holes, z0, z1) {
+  for (let z = z0; z < z1; z += 1.6) {
+    for (const side of [-1, 1]) {
+      const seed = z * 3.7 + side * 91;
+      const pz = z + hash01(seed) * 1.6;
+      if (holes.some((h) => pz > h.startM - 4 && pz < h.endM + 4)) continue;
+      const spread = hash01(seed + 1);
+      const x = side * (7.2 + spread * spread * 55);
+      const y = terrainHeight(x, pz);
+      const pick = hash01(seed + 2);
+      const size = 0.35 + hash01(seed + 3) ** 2 * 1.7;
+      const biome = getBiomeAt(pz).id;
+      if (biome === "sand") {
+        if (pick < 0.2) addCactus(mesh, x, y, pz, seed);
+        else if (pick < 0.5) mesh.boulder([x, y, pz], [size, size * 0.7, size], seed, () => linearColor("#a8804f"));
+        else if (pick < 0.85) addGrassTuft(mesh, x, y, pz, seed, "#9a8a4c");
+      } else if (biome === "snow") {
+        if (pick < 0.5) addPine(mesh, x, y, pz, seed, true);
+        else if (pick < 0.66) mesh.boulder([x, y, pz], [size, size * 0.75, size], seed, (n) => linearColor(n[1] > 0.35 ? "#eef5fb" : "#76828d"));
+      } else if (biome === "mud") {
+        if (pick < 0.22) addDeadTree(mesh, x, y, pz, seed);
+        else if (pick < 0.34) addPine(mesh, x, y, pz, seed, false);
+        else if (pick < 0.85) addGrassTuft(mesh, x, y, pz, seed, "#5f6b35");
+      } else if (pick < 0.6) {
+        const tall = hash01(seed + 5) > 0.8 ? 3.2 : 0.9;
+        mesh.boulder([x, y, pz], [size * 1.3, size * 1.3 * tall, size * 1.2], seed, (n) => linearColor(n[1] > 0.4 ? "#8b9399" : "#646c72"));
+      } else if (pick < 0.7) {
+        addPine(mesh, x, y, pz, seed, false);
+      }
+    }
+  }
+  // Reflector posts mark the road edge, most useful at night
+  for (let z = Math.ceil(z0 / 20) * 20; z < z1; z += 20) {
+    if (holes.some((h) => z > h.startM - 2 && z < h.endM + 2)) continue;
+    for (const side of [-1, 1]) {
+      const x = side * 5.5;
+      const y = terrainHeight(x, z);
+      mesh.box([x, y + 0.45, z], [0.12, 1, 0.07], "#e8edf2");
+      mesh.box([x, y + 0.78, z - 0.04], [0.09, 0.16, 0.03], side < 0 ? "#ff7a1a" : "#ffd9a0", { glow: 1.1 });
+    }
+  }
+}
+
+/** Striped lip and warning posts: red for a gap, amber for a loose bridge. */
+function addHazardMarkers(mesh, hole) {
+  const color = hole.isBridge ? "#f59e0b" : "#ef4444";
+  const halfW = CONFIG.RENDER.ROAD_HALF_WIDTH_M;
+  const z = hole.startM;
+  const lift = (zz) => getBaseTerrainY(zz) + 0.035;
+  for (let i = 0; i < 10; i++) {
+    const x = -halfW + i * 0.96;
+    const stripe = i % 2 ? "#f8fafc" : color;
+    mesh.quad([x, lift(z - 1.1), z - 1.1], [x + 0.96, lift(z - 1.1), z - 1.1], [x + 0.96, lift(z), z], [x, lift(z), z], stripe, {
+      glow: 0.35, outward: [x, -99, z],
+    });
+  }
+  for (const side of [-1, 1]) {
+    const x = side * (halfW + 0.35);
+    const y = getBaseTerrainY(z - 0.6);
+    for (let i = 0; i < 6; i++) {
+      mesh.tube([x, y + i * 0.42, z - 0.6], [x, y + (i + 1) * 0.42, z - 0.6], 0.12, 0.12, i % 2 ? "#f8fafc" : color, { sides: 8, glow: 0.35 });
+    }
+    // Arrow boards point in from the roadside
+    const cx = x + side * 0.9;
+    mesh.box([cx, y + 1.7, z - 0.6], [1.5, 0.8, 0.07], color, { glow: 0.45 });
+    for (const off of [-0.35, 0.15]) {
+      const px = cx - side * off;
+      const pz = z - 0.65;
+      mesh.quad([px, y + 1.98, pz], [px - side * 0.25, y + 1.7, pz], [px, y + 1.42, pz], [px + side * 0.12, y + 1.7, pz], "#ffffff", { glow: 0.5, outward: [px, y + 1.7, z] });
+    }
+  }
+}
+
+function addGoalArch(mesh, z) {
+  const halfW = CONFIG.RENDER.ROAD_HALF_WIDTH_M + 0.6;
+  const y = getBaseTerrainY(z);
+  const top = y + CONFIG.RENDER.GOAL_ARCH_HEIGHT_M;
+  for (const side of [-1, 1]) {
+    for (const dz of [-0.35, 0.35]) {
+      mesh.tube([side * halfW, y - 0.5, z + dz], [side * halfW, top + 0.4, z + dz], 0.12, 0.12, "#d5dde6", { gloss: 0.6 });
+    }
+    for (let i = 0; i < 12; i++) {
+      const a = y + i * 0.85;
+      const flip = i % 2 ? 0.35 : -0.35;
+      mesh.tube([side * halfW, a, z - flip], [side * halfW, a + 0.85, z + flip], 0.05, 0.05, "#aab6c3", { sides: 5 });
+    }
+    mesh.box([side * halfW, top + 0.6, z], [0.5, 0.4, 0.9], "#fff2c8", { glow: 2.2 });
+    // Flag on each tower
+    mesh.surface(
+      (u, v) => [side * (halfW + u * 2.2), top + 0.9 + v * 1.1, z + Math.sin(u * 7) * 0.16],
+      8, 2, side < 0 ? "#f59e0b" : "#ef4444", [0, 0, -1], { glow: 0.6 }
+    );
+  }
+  const columns = 16;
+  const cell = (halfW * 2) / columns;
+  for (let row = 0; row < 3; row++) {
+    for (let col = 0; col < columns; col++) {
+      mesh.box(
+        [-halfW + (col + 0.5) * cell, top - 0.3 - row * cell, z], [cell, cell, 0.18],
+        (row + col) % 2 ? "#15181d" : "#ffffff", { glow: (row + col) % 2 ? 0.05 : 0.7 }
+      );
+    }
+  }
+  for (let i = 0; i < 2; i++) {
+    for (let col = 0; col < 10; col++) {
+      const x = -4.8 + col * 0.96;
+      const a = z + i * 0.8;
+      mesh.quad([x, getBaseTerrainY(a) + 0.04, a], [x + 0.96, getBaseTerrainY(a) + 0.04, a], [x + 0.96, getBaseTerrainY(a + 0.8) + 0.04, a + 0.8], [x, getBaseTerrainY(a + 0.8) + 0.04, a + 0.8], (i + col) % 2 ? "#15181d" : "#ffffff", { outward: [x, -99, a] });
+    }
+  }
+}
+
+/** Green stop box for the braking lesson. */
+function addStopZone(mesh, zone) {
+  const y = getBaseTerrainY(zone.startM) + 0.04;
+  const paint = (x0, x1, za, zb) =>
+    mesh.quad([x0, y, za], [x1, y, za], [x1, y, zb], [x0, y, zb], "#22c55e", { glow: 0.3, outward: [x0, -99, za] });
+  paint(-4.6, 4.6, zone.startM, zone.startM + 0.7);
+  paint(-4.6, 4.6, zone.endM - 0.7, zone.endM);
+  paint(-4.6, -4.1, zone.startM, zone.endM);
+  paint(4.1, 4.6, zone.startM, zone.endM);
+  for (let z = zone.startM + 3; z < zone.endM - 2; z += 3) paint(-0.2, 0.2, z, z + 1.4);
+  for (const z of [zone.startM, zone.endM]) {
+    for (const side of [-1, 1]) {
+      mesh.tube([side * 5.1, y, z], [side * 5.1, y + 2.6, z], 0.08, 0.08, "#e8edf2");
+      mesh.box([side * 5.1, y + 2.3, z], [0.9, 0.7, 0.08], "#22c55e", { glow: 0.6 });
+    }
+  }
+}
+
+/** Bridge at rest; the vertex shader adds sag, sway, and collapse. */
+function buildBridge(bridge) {
+  const mesh = new MeshBuilder();
+  const halfW = CONFIG.RENDER.ROAD_HALF_WIDTH_M;
+  const deck = (z) => {
+    const t = (z - bridge.startM) / (bridge.endM - bridge.startM);
+    return getBridgeLineY(bridge, z) - Math.sin(Math.PI * t) * 0.35;
+  };
+  for (let z = bridge.startM; z < bridge.endM - 0.05; z += 0.5) {
+    const r = hash01(z * 2);
+    const tone = linearColor(shadeRgb([150, 102, 58], 0.7 + r * 0.45));
+    const y = deck(z + 0.21) - 0.06;
+    mesh.box([(r - 0.5) * 0.3, y, z + 0.21], [halfW * 2 - r * 0.4, 0.11, 0.4], tone);
+  }
+  for (const side of [-1, 1]) {
+    const x = side * halfW;
+    for (let z = bridge.startM; z < bridge.endM - 0.01; z += 2) {
+      const end = Math.min(bridge.endM, z + 2);
+      const droop = (zz) => deck(zz) + 1.15 - Math.sin((Math.PI * (zz - bridge.startM)) / (bridge.endM - bridge.startM)) * 0.2;
+      mesh.tube([x, droop(z), z], [x, droop(end), end], 0.045, 0.045, "#cdb07c", { sides: 6, cap: false });
+      mesh.tube([x, deck(z) + 0.03, z], [x, deck(end) + 0.03, end], 0.05, 0.05, "#8d7450", { sides: 6, cap: false });
+      mesh.tube([x, deck(z), z], [x, droop(z), z], 0.022, 0.022, "#cdb07c", { sides: 5, cap: false });
+    }
+  }
+  return mesh.data;
+}
+
+function buildCanister() {
+  const mesh = new MeshBuilder();
+  const red = "#d3211c";
+  const opts = { gloss: 0.6, glow: 0.35 };
+  mesh.box([0, 0, 0], [0.74, 0.86, 0.3], red, opts);
+  mesh.box([0, 0, 0], [0.64, 0.95, 0.24], red, opts);
+  for (const z of [-0.16, 0.16]) {
+    for (const flip of [-1, 1]) {
+      mesh.quad([-0.27, -0.3 * flip, z], [-0.2, -0.36 * flip, z], [0.27, 0.3 * flip, z], [0.2, 0.36 * flip, z], "#ffd9d2", { gloss: 0.5, glow: 0.5, outward: [0, 0, 0] });
+    }
+  }
+  for (const x of [-0.18, 0, 0.18]) mesh.tube([x, 0.46, 0], [x, 0.58, 0], 0.03, 0.03, red, opts);
+  mesh.tube([-0.22, 0.59, 0], [0.22, 0.59, 0], 0.035, 0.035, red, opts);
+  mesh.tube([0.31, 0.4, 0], [0.4, 0.56, 0], 0.075, 0.075, "#f5c542", { gloss: 0.7, glow: 0.4 });
+  return mesh.data;
+}
+
+/* --------------------------------------------------------------- cockpit */
+
+// Cockpit space: driver's eye at the origin, x right, y up, z forward
+const WHEEL = { center: [0, -0.43, 0.58], radius: 0.185, rim: 0.0155, tilt: 0.38, grip: 0.98 };
+const WIPER_PIVOTS = [[0.02, -0.26], [0.66, -0.26]];
+const ELBOW = [0.34, -0.74, 0.12];
+
+/** Point on the (slightly raked) windshield for glass coordinates x, y. */
+function glassPoint(x, y, off = 0) {
+  return [x, y, 1.15 - (y + 0.28) * 0.3226 - off];
+}
+
+function buildJeepExterior() {
+  const mesh = new MeshBuilder();
+  const cx = 0.3;
+  const paint = "#c8460f";
+  mesh.surface((u, v) => {
+    const s = u * 2 - 1;
+    const bulge = 0.032 * Math.exp(-((s * 2.6) ** 4)) * smoothstep01(v * 5);
+    return [cx + s * (0.66 - v * 0.07), -0.3 - 0.05 * v * v - 0.06 * s ** 6 + bulge, 1.2 + v * 1.2];
+  }, 28, 12, paint, [0, 1, 0], { gloss: 0.85 });
+  for (const side of [-1, 1]) {
+    // Fenders, hood latches, and indicator lamps
+    mesh.surface((u, v) => [cx + side * (0.6 + u * 0.34), -0.37 - 0.07 * u * u - 0.07 * (v * 2 - 1) ** 4, 1.35 + v * 1.0], 6, 10, "#23282f", [0, 1, 0], { gloss: 0.35 });
+    mesh.box([cx + side * 0.56, -0.335, 1.75], [0.03, 0.03, 0.1], "#15181c", { gloss: 0.5 });
+    mesh.box([cx + side * 0.78, -0.365, 2.1], [0.1, 0.035, 0.06], "#ff9d2e", { glow: 0.35, gloss: 0.6 });
+  }
+  for (const x of [-0.12, 0.12]) mesh.box([cx + x, -0.288, 1.6], [0.07, 0.012, 0.3], "#1b1f25");
+  // Driver's door mirror
+  mesh.tube([-0.84, -0.2, 1.02], [-0.98, -0.13, 1.06], 0.012, 0.012, "#14181d");
+  mesh.box([-1.04, -0.07, 1.06], [0.22, 0.17, 0.06], "#1a1f26", { gloss: 0.5 });
+  return mesh.data;
+}
+
+function buildMirrors() {
+  const mesh = new MeshBuilder();
+  mesh.box([-1.04, -0.07, 1.025], [0.19, 0.14, 0.006], "#d8e4f0", { gloss: 0.9, glow: 0.35 });
+  mesh.box([0.4, 0.2, 0.853], [0.25, 0.062, 0.006], "#d8e4f0", { gloss: 0.9, glow: 0.35 });
+  return mesh.data;
+}
+
+function buildInterior() {
+  const mesh = new MeshBuilder();
+  const left = -0.82;
+  const right = 1.42;
+  const leather = "#23272d";
+  const trim = "#0f1215";
+  const orange = "#e0661c";
+
+  // Padded dash top with a rounded front lip, then the dash face
+  const dashProfile = [[1.2, -0.285], [1.0, -0.287], [0.84, -0.297], [0.78, -0.312], [0.757, -0.335], [0.762, -0.36], [0.785, -0.52], [0.8, -0.85]];
+  const along = (t) => {
+    const f = Math.min(dashProfile.length - 1.001, Math.max(0, t * (dashProfile.length - 1)));
+    const i = Math.floor(f);
+    const k = f - i;
+    return [0, 1].map((a) => dashProfile[i][a] * (1 - k) + dashProfile[i + 1][a] * k);
+  };
+  mesh.surface((u, v) => {
+    const [z, y] = along(v);
+    return [left + u * (right - left), y + 0.012 * Math.sin(u * Math.PI), z];
+  }, 24, 28, leather, [0, 0.5, -1], { gloss: 0.22 });
+  for (const y of [-0.344, -0.35]) {
+    mesh.box([(left + right) / 2, y + 0.008, 0.755], [right - left, 0.0025, 0.004], orange, { glow: 0.05 });
+  }
+
+  // Instrument binnacle: shell, visor, bezel
+  mesh.surface((u, v) => {
+    const a = Math.PI * u;
+    return [-Math.cos(a) * 0.185, -0.415 + Math.sin(a) ** 0.6 * 0.085, 0.7 + v * 0.14];
+  }, 24, 3, trim, [0, 1, 0], { gloss: 0.3 });
+  mesh.box([0, -0.425, 0.768], [0.35, 0.16, 0.012], "#08090b", { gloss: 0.4 });
+  mesh.box([0, -0.505, 0.742], [0.35, 0.02, 0.03], trim);
+
+  // Center screen bezel, knobs, switches
+  mesh.box([0.47, -0.415, 0.765], [0.3, 0.185, 0.03], "#0a0c0f", { gloss: 0.6 });
+  for (const [x, w] of [[0.318, 0.004], [0.622, 0.004]]) mesh.box([x, -0.415, 0.75], [w, 0.185, 0.012], "#9aa5b1", { gloss: 0.8 });
+  for (let i = 0; i < 5; i++) {
+    mesh.box([0.37 + i * 0.05, -0.535, 0.772], [0.036, 0.024, 0.02], "#2d333b", { gloss: 0.4 });
+    mesh.box([0.37 + i * 0.05, -0.53, 0.7605], [0.014, 0.003, 0.002], i === 1 ? "#ffb03a" : "#7fd6ff", { glow: 0.7 });
+  }
+
+  // Round air vents with slats
+  for (const x of [-0.33, -0.6, 0.71, 1.24]) {
+    const c = [x, -0.41, 0.762];
+    mesh.tube(c, [x, -0.41, 0.742], 0.058, 0.054, "#8f9aa6", { sides: 22, gloss: 0.8 });
+    mesh.tube([x, -0.41, 0.745], [x, -0.41, 0.74], 0.047, 0.047, "#07080a", { sides: 22 });
+    for (let i = -1; i <= 1; i++) mesh.box([x, -0.41 + i * 0.024, 0.737], [0.084 - Math.abs(i) * 0.018, 0.005, 0.006], "#39414b", { gloss: 0.5 });
+  }
+
+  // Passenger grab bar and glovebox seam
+  mesh.tube([0.8, -0.395, 0.72], [1.14, -0.395, 0.72], 0.014, 0.014, "#14171b", { sides: 12, gloss: 0.4 });
+  for (const x of [0.8, 1.14]) mesh.tube([x, -0.395, 0.72], [x, -0.395, 0.78], 0.017, 0.02, "#8f9aa6", { sides: 10, gloss: 0.8 });
+  mesh.box([0.97, -0.46, 0.772], [0.42, 0.004, 0.004], trim);
+
+  // Doors
+  for (const [x, s] of [[left - 0.02, 1], [right + 0.02, -1]]) {
+    mesh.box([x, -0.62, 0.35], [0.07, 0.6, 1.75], "#1b1f25", { gloss: 0.2 });
+    mesh.box([x + s * 0.045, -0.4, 0.45], [0.05, 0.045, 0.6], leather, { gloss: 0.25 });
+    mesh.box([x + s * 0.04, -0.315, 0.35], [0.012, 0.006, 1.6], orange, { glow: 0.04 });
+  }
+
+  // Windshield frame, pillars, header, roll cage
+  const frame = "#15191e";
+  for (const x of [left, right]) {
+    mesh.tube(glassPoint(x, -0.32), glassPoint(x * 0.98, 0.38), 0.036, 0.034, frame, { sides: 10, gloss: 0.3 });
+    mesh.tube(glassPoint(x, 0.38), [x, 0.42, -0.5], 0.035, 0.035, frame, { sides: 10, gloss: 0.3 });
+  }
+  mesh.tube(glassPoint(left, -0.285), glassPoint(right, -0.285), 0.014, 0.014, frame, { sides: 8 });
+  mesh.box([(left + right) / 2, 0.385, 0.9], [right - left, 0.07, 0.1], frame, { gloss: 0.2 });
+  mesh.box([(left + right) / 2, 0.44, 0.2], [right - left, 0.03, 1.5], "#22262c");
+  for (const x of [-0.16, 0.92]) {
+    mesh.box([x, 0.335, 0.82], [0.46, 0.09, 0.016], "#31363d", { gloss: 0.1 });
+    mesh.box([x, 0.292, 0.82], [0.46, 0.004, 0.018], orange);
+  }
+  mesh.tube([0.4, 0.36, 0.89], [0.4, 0.22, 0.875], 0.009, 0.009, frame);
+  mesh.box([0.4, 0.2, 0.872], [0.275, 0.085, 0.034], "#0d1013", { gloss: 0.5 });
+  return mesh.data;
+}
+
+function buildWiper() {
+  const mesh = new MeshBuilder();
+  mesh.box([0.16, 0, 0], [0.32, 0.013, 0.008], "#0b0d10", { gloss: 0.3 });
+  mesh.box([0.28, 0.006, 0.004], [0.35, 0.01, 0.014], "#050607", { gloss: 0.2 });
+  mesh.tube([0, 0, -0.012], [0, 0, 0.012], 0.016, 0.016, "#0b0d10");
+  return mesh.data;
+}
+
+/**
+ * Steering wheel with both gloved hands gripping it, in wheel space:
+ * x right, y up along the wheel, z toward the driver.
+ */
+function buildWheelAndHands() {
+  const mesh = new MeshBuilder();
+  const { radius, rim, grip } = WHEEL;
+  const ring = (a, b, r, tube) => [Math.sin(a) * (r + tube * Math.cos(b)), Math.cos(a) * (r + tube * Math.cos(b)), tube * Math.sin(b)];
+  const addRing = (r, tube, color, opts, from = 0, to = 1) => {
+    const nu = 56;
+    const nv = 12;
+    for (let i = 0; i < nu; i++) {
+      for (let j = 0; j < nv; j++) {
+        const corners = [[i, j], [i + 1, j], [i + 1, j + 1], [i, j + 1]].map(([u, v]) => [(from + (to - from) * (u / nu)) * Math.PI * 2, (v / nv) * Math.PI * 2]);
+        const p = corners.map(([a, b]) => ring(a, b, r, tube));
+        const n = corners.map(([a, b]) => ring(a, b, 0, 1));
+        mesh.tri(p[0], p[1], p[2], color, { ...opts, normals: [n[0], n[1], n[2]] });
+        mesh.tri(p[0], p[2], p[3], color, { ...opts, normals: [n[0], n[2], n[3]] });
+      }
+    }
+  };
+  addRing(radius, rim, "#1a1d22", { gloss: 0.3 });
+  addRing(radius, rim * 1.04, "#e0661c", { gloss: 0.3 }, -0.012, 0.012); // top-center marker
+  for (const a of [Math.PI / 2 + 0.12, -Math.PI / 2 - 0.12, Math.PI]) {
+    const tip = [Math.sin(a) * radius, Math.cos(a) * radius, 0];
+    mesh.tube(V3.scale(tip, 0.2), tip, 0.017, 0.011, "#8c97a3", { sides: 10, gloss: 0.8 });
+  }
+  mesh.tube([0, 0, -0.02], [0, 0, 0.022], 0.056, 0.05, "#15181c", { sides: 28, gloss: 0.35 });
+  mesh.tube([0, 0, 0.022], [0, 0, 0.026], 0.024, 0.022, "#e0661c", { sides: 20, gloss: 0.6 });
+  mesh.tube([0, 0, -0.1], [0, 0, -0.02], 0.035, 0.035, "#0f1215", { sides: 14 });
+
+  // One hand as blended capsules around the rim: t along the rim, r outward, n toward the driver
+  const capsule = (p, a, b, ra, rb) => {
+    const ab = V3.sub(b, a);
+    const t = Math.max(0, Math.min(1, V3.dot(V3.sub(p, a), ab) / V3.dot(ab, ab)));
+    const d = V3.sub(p, V3.add(a, V3.scale(ab, t)));
+    return Math.hypot(d[0], d[1], d[2]) - (ra + (rb - ra) * t);
+  };
+  const blend = (a, b, k) => {
+    const h = Math.max(0, Math.min(1, 0.5 + (0.5 * (b - a)) / k));
+    return b + (a - b) * h - k * h * (1 - h);
+  };
+  const fingers = [-0.034, -0.0125, 0.009, 0.03].map((t, i) => {
+    const long = [0.9, 1, 1.03, 0.97][i];
+    return [
+      [t * 0.92, 0.041 * long, 0.012], [t, 0.037 * long, -0.016], [t, 0.008, -0.034 * long],
+      [t, -0.021 * long, -0.022], [t * 0.98, -0.027 * long, 0.003],
+    ];
+  });
+  const handSdf = (p) => {
+    let palm = capsule(p, [-0.026, 0.033, 0.026], [0.022, 0.035, 0.022], 0.0185, 0.0175);
+    palm = blend(palm, capsule(p, [-0.03, 0.022, 0.032], [0.018, 0.018, 0.03], 0.0155, 0.0145), 0.016);
+    palm = blend(palm, capsule(p, [-0.034, 0.034, 0.034], [-0.066, 0.04, 0.062], 0.021, 0.0235), 0.022);
+    let d = palm;
+    d = blend(d, capsule(p, [-0.006, 0.02, 0.036], [0.03, 0.006, 0.0285], 0.0135, 0.0115), 0.012);
+    d = Math.min(d, blend(d, capsule(p, [0.03, 0.006, 0.0285], [0.058, 0.0, 0.0235], 0.0112, 0.0095), 0.006));
+    for (const f of fingers) {
+      let finger = 9;
+      for (let i = 0; i < f.length - 1; i++) {
+        finger = blend(finger, capsule(p, f[i], f[i + 1], 0.0106 - i * 0.0006, 0.0101 - i * 0.0006), 0.003);
+      }
+      d = blend(d, finger, 0.0035);
+    }
+    return d;
+  };
+  const tan = linearColor("#8a5a34");
+  const dark = linearColor("#2a211b");
+  const knuckle = linearColor("#c98a52");
+  const gloveColor = (p) => {
+    if (p[0] < -0.05) return dark; // wrist strap
+    const overKnuckles = Math.exp(-(((p[2] - 0.008) / 0.011) ** 2)) * (p[1] > 0.03 ? 1 : 0);
+    const seam = Math.abs(Math.sin((p[0] + 0.0015) * 146)) < 0.16 && p[2] < 0.0 ? 0.6 : 1;
+    return V3.scale(V3.mix(tan, knuckle, overKnuckles * 0.8), seam);
+  };
+  for (const side of [-1, 1]) {
+    // side -1 is the left hand; tangent points up toward the top of the wheel
+    const out = [side * Math.sin(grip), Math.cos(grip), 0];
+    const tangent = [-side * Math.cos(grip), Math.sin(grip), 0];
+    const rotate = (v) => [tangent[0] * v[0] + out[0] * v[1], tangent[1] * v[0] + out[1] * v[1], v[2]];
+    const place = (p) => V3.add(V3.scale(out, radius), rotate(p));
+    addSdfMesh(mesh, handSdf, [-0.1, -0.046, -0.055], [0.076, 0.08, 0.096], 0.0032, gloveColor, place, rotate, 0.3);
+  }
+  return mesh.data;
+}
+
+/** Wrist position in wheel space, where the sleeve attaches. */
+function wristInWheel(side) {
+  const t = -0.062;
+  const r = WHEEL.radius + 0.04;
+  return [side * (Math.sin(WHEEL.grip) * r - Math.cos(WHEEL.grip) * t), Math.cos(WHEEL.grip) * r + Math.sin(WHEEL.grip) * t, 0.058];
+}
+
+/** Jacket sleeve along +z from the cuff (z = 0) to the elbow (z = 1). */
+function buildSleeve() {
+  const mesh = new MeshBuilder();
+  const radiusAt = (v) => 0.031 + v * 0.03 + Math.sin(v * 46) * 0.0016 * (1 - v);
+  mesh.surface((u, v) => {
+    const a = u * Math.PI * 2;
+    return [Math.cos(a) * radiusAt(v), Math.sin(a) * radiusAt(v), v];
+  }, 20, 30, "#2f4258", [0, 0, 0], { gloss: 0.12 });
+  // surface() cannot orient a closed tube, so point normals away from the axis
+  for (let i = 0; i < mesh.data.length; i += 11) {
+    const outward = mesh.data[i] * mesh.data[i + 3] + mesh.data[i + 1] * mesh.data[i + 4];
+    if (outward < 0) for (let k = 3; k < 6; k++) mesh.data[i + k] *= -1;
+  }
+  mesh.tube([0, 0, -0.04], [0, 0, 0.06], 0.0345, 0.0345, "#e0661c", { sides: 20 });
+  return mesh.data;
+}
+
+/* ------------------------------------------------------- dashboard screens */
+
+/** Instrument cluster: speed, rev counter, fuel, gear, odometer, warning lamps. */
+function drawCluster(c, w, h, env) {
+  const jeep = state.jeep;
+  const kmh = Math.abs(jeep.speed) * 3.6;
+  const throttle = state.keys.forward;
+  const ratio = Math.min(1, kmh / (CONFIG.MAX_FORWARD_SPEED * 3.6));
+  const gear = jeep.speed < -0.3 ? "R" : kmh < 2 ? "N" : String(Math.min(5, 1 + Math.floor(ratio * 4.99)));
+  const inGear = gear === "R" || gear === "N" ? ratio : (ratio * 4.99) % 1;
+  const rpm = 0.12 + inGear * 0.5 + (throttle ? 0.18 : 0) + Math.sin(state.elapsedTime * 31) * 0.006;
+  const fuel = state.fuel / 100;
+  const lowFuel = state.fuel < CONFIG.LOW_FUEL_THRESHOLD;
+
+  const bg = c.createLinearGradient(0, 0, 0, h);
+  bg.addColorStop(0, "#0b0f15");
+  bg.addColorStop(1, "#05070a");
+  c.fillStyle = bg;
+  c.fillRect(0, 0, w, h);
+  c.textAlign = "center";
+  c.textBaseline = "middle";
+
+  const dial = (x, y, r, value, max, stepBy, labelEvery, redFrom, accent, caption) => {
+    const a0 = Math.PI * 0.78;
+    const sweep = Math.PI * 1.44;
+    const face = c.createRadialGradient(x, y, r * 0.2, x, y, r);
+    face.addColorStop(0, "#1a222c");
+    face.addColorStop(1, "#090c11");
+    c.fillStyle = face;
+    c.beginPath();
+    c.arc(x, y, r, 0, Math.PI * 2);
+    c.fill();
+    c.lineWidth = 5;
+    c.strokeStyle = "#5c6874";
+    c.stroke();
+    c.lineWidth = 9;
+    c.strokeStyle = accent;
+    c.beginPath();
+    c.arc(x, y, r * 0.93, a0, a0 + sweep * Math.max(0, Math.min(1, value / max)));
+    c.stroke();
+    for (let v = 0; v <= max + 1e-6; v += stepBy) {
+      const a = a0 + (v / max) * sweep;
+      const major = Math.round(v / stepBy) % labelEvery === 0;
+      const red = v >= redFrom;
+      c.strokeStyle = red ? "#ff5a4d" : "#e6edf5";
+      c.lineWidth = major ? 5 : 2.5;
+      c.beginPath();
+      c.moveTo(x + Math.cos(a) * r * 0.87, y + Math.sin(a) * r * 0.87);
+      c.lineTo(x + Math.cos(a) * r * (major ? 0.74 : 0.8), y + Math.sin(a) * r * (major ? 0.74 : 0.8));
+      c.stroke();
+      if (major) {
+        c.fillStyle = red ? "#ff8a80" : "#e6edf5";
+        c.font = `600 ${Math.round(r * 0.145)}px system-ui, sans-serif`;
+        c.fillText(String(Math.round(v)), x + Math.cos(a) * r * 0.6, y + Math.sin(a) * r * 0.6);
+      }
+    }
+    const a = a0 + Math.max(0, Math.min(1, value / max)) * sweep;
+    c.strokeStyle = "#ff6a2b";
+    c.lineWidth = 8;
+    c.lineCap = "round";
+    c.beginPath();
+    c.moveTo(x - Math.cos(a) * r * 0.14, y - Math.sin(a) * r * 0.14);
+    c.lineTo(x + Math.cos(a) * r * 0.8, y + Math.sin(a) * r * 0.8);
+    c.stroke();
+    c.lineCap = "butt";
+    c.fillStyle = "#2b333d";
+    c.beginPath();
+    c.arc(x, y, r * 0.12, 0, Math.PI * 2);
+    c.fill();
+    c.fillStyle = "#9fb0c2";
+    c.font = `600 ${Math.round(r * 0.12)}px system-ui, sans-serif`;
+    c.fillText(caption, x, y + r * 0.82);
+  };
+
+  dial(w * 0.2, h * 0.5, h * 0.44, kmh, 140, 10, 2, 999, "#f59e0b", "km/h");
+  dial(w * 0.8, h * 0.5, h * 0.44, rpm * 8, 8, 0.5, 2, 6.5, "#38bdf8", "rpm ×1000");
+
+  // Middle column: digital speed, gear, fuel bar, odometer
+  const cx = w * 0.5;
+  c.fillStyle = "#ffffff";
+  c.font = `700 ${Math.round(h * 0.25)}px system-ui, sans-serif`;
+  c.fillText(String(Math.round(kmh)), cx, h * 0.24);
+  c.fillStyle = "#fbbf24";
+  c.font = `700 ${Math.round(h * 0.13)}px system-ui, sans-serif`;
+  c.fillText(`Gear ${gear}`, cx, h * 0.45);
+  const barW = w * 0.17;
+  const barX = cx - barW / 2;
+  c.fillStyle = "#212a34";
+  c.fillRect(barX, h * 0.58, barW, h * 0.075);
+  const blink = !lowFuel || Math.sin(state.elapsedTime * 8) > -0.2;
+  c.fillStyle = lowFuel ? (blink ? "#ff4d3d" : "#5a1c17") : "#34d399";
+  c.fillRect(barX, h * 0.58, barW * fuel, h * 0.075);
+  c.fillStyle = lowFuel ? "#ff8a80" : "#cfe0ef";
+  c.font = `600 ${Math.round(h * 0.085)}px system-ui, sans-serif`;
+  c.fillText(`Fuel ${Math.ceil(state.fuel)}%`, cx, h * 0.72);
+
+  // Warning lamps: low fuel, headlights, wipers, hazard ahead
+  const lamps = [
+    ["FUEL", lowFuel && blink, "#ff4d3d"],
+    ["LIGHTS", env.night > 0.35, "#4ade80"],
+    ["WIPERS", env.rain > 0.05, "#38bdf8"],
+    ["HAZARD", !!getHazardWarning(), "#fbbf24"],
+  ];
+  c.font = `700 ${Math.round(h * 0.052)}px system-ui, sans-serif`;
+  lamps.forEach(([name, on, color], i) => {
+    c.fillStyle = on ? color : "#222a33";
+    const x = cx + (i % 2 ? 1 : -1) * w * 0.045;
+    c.fillText(name, x, h * (i < 2 ? 0.85 : 0.93));
+  });
+}
+
+/** Center screen: ground profile ahead with hazards, plus biome, weather, and progress. */
+function drawRouteScreen(c, w, h, env) {
+  const jeep = state.jeep;
+  c.fillStyle = "#07131c";
+  c.fillRect(0, 0, w, h);
+  c.textBaseline = "middle";
+  c.textAlign = "left";
+  c.fillStyle = "#ffffff";
+  c.font = `700 ${Math.round(h * 0.105)}px system-ui, sans-serif`;
+  c.fillText(getBiomeAt(jeep.z).name, w * 0.05, h * 0.11);
+  c.textAlign = "right";
+  c.fillStyle = "#9fd8ff";
+  c.font = `600 ${Math.round(h * 0.085)}px system-ui, sans-serif`;
+  c.fillText(env.label, w * 0.95, h * 0.11);
+
+  const ahead = 160;
+  const back = 15;
+  const toX = (z) => ((z - jeep.z + back) / (ahead + back)) * w;
+  const toY = (y) => h * 0.55 - (y - jeep.y) * h * 0.026;
+  c.strokeStyle = "rgba(120, 190, 230, 0.14)";
+  c.lineWidth = 2;
+  for (let z = Math.ceil((jeep.z - back) / 25) * 25; z < jeep.z + ahead; z += 25) {
+    c.beginPath();
+    c.moveTo(toX(z), h * 0.2);
+    c.lineTo(toX(z), h * 0.82);
+    c.stroke();
+  }
+  for (let z = jeep.z - back; z < jeep.z + ahead; z += 1.25) {
+    const hole = track.holes.find((item) => z > item.startM && z < item.endM);
+    if (hole && !hole.isBridge) continue;
+    const biome = getBiomeAt(z);
+    const x = toX(z);
+    const top = toY(getBaseTerrainY(z));
+    const wide = (1.25 / (ahead + back)) * w + 1;
+    if (hole) {
+      c.fillStyle = "#f59e0b";
+      c.fillRect(x, top, wide, h * 0.02);
+    } else {
+      c.fillStyle = biome.subsurface;
+      c.fillRect(x, top, wide, h * 0.84 - top);
+      c.fillStyle = biome.surface;
+      c.fillRect(x, top, wide, h * 0.025);
+    }
+  }
+  for (const hole of track.holes) {
+    const x = toX(hole.startM);
+    if (x < 0 || x > w) continue;
+    c.fillStyle = hole.isBridge ? "#f59e0b" : "#ff4d3d";
+    c.textAlign = "center";
+    c.font = `700 ${Math.round(h * 0.075)}px system-ui, sans-serif`;
+    c.fillText(hole.isBridge ? "Bridge" : "Gap", Math.min(w * 0.88, Math.max(w * 0.1, toX((hole.startM + hole.endM) / 2))), h * 0.26);
+  }
+  c.fillStyle = "#ff4d3d";
+  for (const can of state.canisters) {
+    const x = toX(can.z);
+    if (!can.collected && x > 0 && x < w) c.fillRect(x - 6, toY(can.y) - 14, 12, 16);
+  }
+  const jx = toX(jeep.z);
+  const jy = toY(jeep.y);
+  c.fillStyle = "#ffffff";
+  c.beginPath();
+  c.moveTo(jx, jy - 4);
+  c.lineTo(jx - 12, jy - 26);
+  c.lineTo(jx + 12, jy - 26);
+  c.fill();
+
+  c.fillStyle = "#0b1c28";
+  c.fillRect(0, h * 0.84, w, h * 0.16);
+  c.fillStyle = "#1d3442";
+  c.fillRect(w * 0.05, h * 0.895, w * 0.55, h * 0.05);
+  c.fillStyle = "#38bdf8";
+  c.fillRect(w * 0.05, h * 0.895, w * 0.55 * Math.max(0, Math.min(1, jeep.z / track.lengthM)), h * 0.05);
+  c.textAlign = "right";
+  c.fillStyle = "#e6f4ff";
+  c.font = `700 ${Math.round(h * 0.085)}px system-ui, sans-serif`;
+  c.fillText(`${Math.max(0, Math.ceil(track.lengthM - jeep.z))} m left`, w * 0.96, h * 0.925);
+}
+
+/* --------------------------------------------------------------- renderer */
+
+function createNoisePixels(size) {
+  const pixels = new Uint8Array(size * size * 4);
+  const lattice = (cells, seed) => {
+    const v = Float32Array.from({ length: cells * cells }, (_, i) => hash01(i * 1.13 + seed));
+    return (x, y) => {
+      const fx = (x / size) * cells;
+      const fy = (y / size) * cells;
+      const xi = Math.floor(fx);
+      const yi = Math.floor(fy);
+      const u = smoothstep01(fx - xi);
+      const w = smoothstep01(fy - yi);
+      const at = (a, b) => v[(a % cells) + (b % cells) * cells];
+      return (at(xi, yi) * (1 - u) + at(xi + 1, yi) * u) * (1 - w) + (at(xi, yi + 1) * (1 - u) + at(xi + 1, yi + 1) * u) * w;
+    };
+  };
+  const octaves = (seed) => [4, 8, 16, 32, 64].map((cells, i) => [lattice(cells, seed + i * 31), 0.5 ** (i + 1)]);
+  const a = octaves(3);
+  const b = octaves(517);
+  const sum = (list, x, y) => Math.max(0, Math.min(1, (list.reduce((t, [fn, k]) => t + fn(x, y) * k, 0) / 0.97 - 0.5) * 1.7 + 0.5));
+  const cells = 9; // cracked-rock pattern
+  const points = Array.from({ length: cells * cells }, (_, i) => [hash01(i * 2.3 + 7), hash01(i * 4.1 + 19)]);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const gx = (x / size) * cells;
+      const gy = (y / size) * cells;
+      let d1 = 9;
+      let d2 = 9;
+      for (let j = -1; j <= 1; j++) {
+        for (let i = -1; i <= 1; i++) {
+          const cx = Math.floor(gx) + i;
+          const cy = Math.floor(gy) + j;
+          const p = points[((cx + cells) % cells) + ((cy + cells) % cells) * cells];
+          const d = Math.hypot(cx + p[0] - gx, cy + p[1] - gy);
+          if (d < d1) [d1, d2] = [d, d1];
+          else if (d < d2) d2 = d;
+        }
+      }
+      const i = (x + y * size) * 4;
+      pixels[i] = sum(a, x, y) * 255;
+      pixels[i + 1] = sum(b, x, y) * 255;
+      pixels[i + 2] = hash01(x * 1.7 + y * 311.3) * 255;
+      pixels[i + 3] = Math.min(1, (d2 - d1) * 1.6) * 255;
+    }
+  }
+  return pixels;
+}
+
+/**
+ * Create the renderer. Throws when WebGL2 is unavailable so the caller can fall back.
+ */
+function createRenderer3D(canvas) {
+  const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, powerPreference: "high-performance" });
+  if (!gl) throw new Error("WebGL2 is not supported");
+  const R = CONFIG.RENDER3D;
+
+  function compile(type, source) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS) && !gl.isContextLost()) {
+      throw new Error(`Shader error: ${gl.getShaderInfoLog(shader)}`);
+    }
+    return shader;
+  }
+
+  function createProgram(vs, fs) {
+    const program = gl.createProgram();
+    gl.attachShader(program, compile(gl.VERTEX_SHADER, vs));
+    gl.attachShader(program, compile(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS) && !gl.isContextLost()) {
+      throw new Error(`Link error: ${gl.getProgramInfoLog(program)}`);
+    }
+    const uniforms = new Map();
+    const count = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS) || 0;
+    for (let i = 0; i < count; i++) {
+      const info = gl.getActiveUniform(program, i);
+      uniforms.set(info.name.replace("[0]", ""), { type: info.type, at: gl.getUniformLocation(program, info.name) });
+    }
+    return { program, uniforms };
+  }
+
+  /** Bind a program and set the uniforms it actually uses. */
+  function use(prog, ...groups) {
+    gl.useProgram(prog.program);
+    for (const values of groups) setUniforms(prog, values);
+  }
+
+  function setUniforms({ uniforms }, values) {
+    for (const name in values) {
+      const u = uniforms.get(name);
+      if (!u) continue;
+      const v = values[name];
+      if (u.type === gl.FLOAT) gl.uniform1f(u.at, v);
+      else if (u.type === gl.FLOAT_VEC2) gl.uniform2fv(u.at, v);
+      else if (u.type === gl.FLOAT_VEC3) gl.uniform3fv(u.at, v);
+      else if (u.type === gl.FLOAT_VEC4) gl.uniform4fv(u.at, v);
+      else if (u.type === gl.FLOAT_MAT4) gl.uniformMatrix4fv(u.at, false, v);
+      else gl.uniform1i(u.at, v); // samplers
+    }
+  }
+
+  const programs = {
+    object: createProgram(OBJECT_VS, OBJECT_FS),
+    depth: createProgram(OBJECT_VS, DEPTH_FS),
+    terrain: createProgram(TERRAIN_VS, TERRAIN_FS),
+    sky: createProgram(FULLSCREEN_VS, SKY_FS),
+    precip: createProgram(PRECIP_VS, PRECIP_FS),
+    sprite: createProgram(SPRITE_VS, SPRITE_FS),
+    glass: createProgram(FULLSCREEN_VS, GLASS_FS),
+    screen: createProgram(SCREEN_VS, SCREEN_FS),
+  };
+
+  /** Upload interleaved floats; layout lists the component count of each attribute. */
+  function createMesh(data, layout = [3, 3, 3, 2], { divisor = 0, usage = gl.STATIC_DRAW } = {}) {
+    const vao = gl.createVertexArray();
+    const buffer = gl.createBuffer();
+    const stride = layout.reduce((a, b) => a + b, 0);
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, data instanceof Float32Array ? data : new Float32Array(data), usage);
+    let offset = 0;
+    layout.forEach((size, i) => {
+      gl.enableVertexAttribArray(i);
+      gl.vertexAttribPointer(i, size, gl.FLOAT, false, stride * 4, offset * 4);
+      gl.vertexAttribDivisor(i, divisor);
+      offset += size;
+    });
+    gl.bindVertexArray(null);
+    return { vao, buffer, count: data.length / stride };
+  }
+
+  function draw(mesh) {
+    if (!mesh.count) return;
+    gl.bindVertexArray(mesh.vao);
+    gl.drawArrays(gl.TRIANGLES, 0, mesh.count);
+  }
+
+  function createTexture(unit, filterMin, filterMag, wrap) {
+    const texture = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filterMin);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filterMag);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+    return texture;
+  }
+
+  // Texture units stay fixed: 0 noise, 1 shadow, 2 scene, 3 cluster, 4 route screen
+  createTexture(0, gl.LINEAR_MIPMAP_LINEAR, gl.LINEAR, gl.REPEAT);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 256, 256, 0, gl.RGBA, gl.UNSIGNED_BYTE, createNoisePixels(256));
+  gl.generateMipmap(gl.TEXTURE_2D);
+
+  const shadowTexture = createTexture(1, gl.LINEAR, gl.LINEAR, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, R.SHADOW_SIZE, R.SHADOW_SIZE, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+  const shadowTarget = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, shadowTarget);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowTexture, 0);
+
+  function createPanel(unit, width, height, paint, quad) {
+    const art = document.createElement("canvas");
+    art.width = width;
+    art.height = height;
+    createTexture(unit, gl.LINEAR_MIPMAP_LINEAR, gl.LINEAR, gl.CLAMP_TO_EDGE);
+    const [cx, cy, z, w, h, lean] = quad;
+    const at = (u, v) => [cx + (u - 0.5) * w, cy + (0.5 - v) * h, z + (0.5 - v) * lean, u, v];
+    return {
+      unit, paint, art, art2d: art.getContext("2d"),
+      mesh: createMesh([at(0, 0), at(1, 0), at(1, 1), at(0, 0), at(1, 1), at(0, 1)].flat(), [3, 2]),
+    };
+  }
+
+  function repaintPanel(panel, env) {
+    panel.paint(panel.art2d, panel.art.width, panel.art.height, env);
+    gl.activeTexture(gl.TEXTURE0 + panel.unit);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, panel.art);
+    gl.generateMipmap(gl.TEXTURE_2D);
+  }
+
+  const panels = [
+    createPanel(3, 1024, 460, drawCluster, [0, -0.427, 0.742, 0.31, 0.139, 0.012]),
+    createPanel(4, 640, 380, drawRouteScreen, [0.47, -0.415, 0.747, 0.272, 0.161, 0]),
+  ];
+
+  const meshes = {
+    canister: createMesh(buildCanister()),
+    exterior: createMesh(buildJeepExterior()),
+    mirrors: createMesh(buildMirrors()),
+    interior: createMesh(buildInterior()),
+    wiper: createMesh(buildWiper()),
+    wheel: createMesh(buildWheelAndHands()),
+    sleeve: createMesh(buildSleeve()),
+  };
+  const seeds = createMesh(
+    Float32Array.from({ length: Math.max(R.RAIN_DROPS, R.SNOW_FLAKES) * 4 }, () => Math.random()), [4], { divisor: 1 }
+  );
+  const MAX_SPRITES = 160;
+  const spriteData = new Float32Array(MAX_SPRITES * 8);
+  const sprites = createMesh(spriteData, [4, 4], { divisor: 1, usage: gl.DYNAMIC_DRAW });
+  const emptyVao = gl.createVertexArray();
+
+  /* ---- render targets */
+
+  let width = 1;
+  let height = 1;
+  let quality = 1; // 1: shadows and anti-aliasing, 0: neither
+  let sceneTexture = null;
+  let colorBuffer = null;
+  let depthBuffer = null;
+  const drawTarget = gl.createFramebuffer();
+  const resolveTarget = gl.createFramebuffer();
+
+  function resize(w, h) {
+    width = Math.max(2, w);
+    height = Math.max(2, h);
+    canvas.width = width;
+    canvas.height = height;
+    gl.deleteTexture(sceneTexture);
+    gl.deleteRenderbuffer(colorBuffer);
+    gl.deleteRenderbuffer(depthBuffer);
+
+    const samples = quality ? Math.min(R.MSAA, gl.getParameter(gl.MAX_SAMPLES)) : 0;
+    sceneTexture = createTexture(2, gl.LINEAR_MIPMAP_LINEAR, gl.LINEAR, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    colorBuffer = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, colorBuffer);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.RGBA8, width, height);
+    depthBuffer = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depthBuffer);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.DEPTH_COMPONENT24, width, height);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, colorBuffer);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthBuffer);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, resolveTarget);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sceneTexture, 0);
+  }
+
+  /** Give up shadows and anti-aliasing once; returns false when nothing is left to drop. */
+  function lowerQuality() {
+    if (!quality) return false;
+    quality = 0;
+    resize(width, height);
+    return true;
+  }
+
+  /* ---- course geometry, built once per track */
+
+  const worlds = new Map();
+  let world = null;
+
+  function setTrack(nextTrack) {
+    if (!worlds.has(nextTrack.id)) worlds.set(nextTrack.id, buildWorld(nextTrack));
+    world = worlds.get(nextTrack.id);
+  }
+
+  function buildWorld(source) {
+    const chunks = [];
+    for (let z = -80; z < source.lengthM + R.VIEW_DISTANCE_M; z += R.CHUNK_M) {
+      const end = z + R.CHUNK_M;
+      const props = new MeshBuilder();
+      addScenery(props, source.holes, z, end);
+      for (const hole of source.holes) {
+        if (hole.startM >= z && hole.startM < end) addHazardMarkers(props, hole);
+      }
+      if (source.lengthM >= z && source.lengthM < end) addGoalArch(props, source.lengthM);
+      if (source.id === "training") {
+        const zone = CONFIG.TRAINING.STOP_ZONE;
+        if (zone.startM >= z && zone.startM < end) addStopZone(props, zone);
+      }
+      chunks.push({ z0: z, z1: end, terrain: createMesh(buildTerrainChunk(source.holes, z, end)), props: createMesh(props.data) });
+    }
+    const bridges = new Map();
+    for (const def of source.bridges) {
+      const line = { ...def, yStart: getBaseTerrainY(def.startM), yEnd: getBaseTerrainY(def.endM) };
+      bridges.set(def.id, createMesh(buildBridge(line)));
+    }
+    return { chunks, bridges, biomeEnd: source.biome ? [1e5, 2e5, 3e5] : BIOME_LIST.slice(0, 3).map((b) => b.endM) };
+  }
+
+  /* ---- per-frame drawing */
+
+  const IDENTITY = basisMatrix([1, 0, 0], [0, 1, 0], [0, 0, 1]);
+  const WHITE = [1, 1, 1];
+  const NO_BRIDGE = { uModel: IDENTITY, uTint: WHITE, uBridge: [0, 0, 0, 0], uBridgeDrop: 0 };
+  const surfaceColors = new Float32Array(BIOME_LIST.flatMap((b) => linearColor(b.surface)));
+  const subsurfaceColors = new Float32Array(BIOME_LIST.flatMap((b) => linearColor(b.subsurface)));
+  const precipShift = { rain: [0, 0, 0], snow: [0, 0, 0] };
+  let lastTime = 0;
+  let wiperPhase = 0;
+  let frameCount = 0;
+
+  function cameraFor(jeep) {
+    const deg = Math.PI / 180;
+    const cp = Math.cos(jeep.pitch);
+    const sp = Math.sin(jeep.pitch);
+    const cr = Math.cos(jeep.roll);
+    const sr = Math.sin(jeep.roll);
+    const fwd = [0, sp, cp];
+    const up0 = [0, cp, -sp];
+    const right = V3.sub([cr, 0, 0], V3.scale(up0, sr));
+    const up = V3.add(V3.scale(up0, cr), [sr, 0, 0]);
+    const yaw = state.gaze.yawDeg * deg;
+    const tilt = state.gaze.pitchDeg * deg;
+    // Gaze turns the head inside the cabin
+    const headRight = [Math.cos(yaw), 0, -Math.sin(yaw)];
+    const level = [Math.sin(yaw), 0, Math.cos(yaw)];
+    const headFwd = V3.add(V3.scale(level, Math.cos(tilt)), [0, Math.sin(tilt), 0]);
+    const headUp = V3.sub([0, Math.cos(tilt), 0], V3.scale(level, Math.sin(tilt)));
+    const toWorld = (v) => V3.add(V3.add(V3.scale(right, v[0]), V3.scale(up, v[1])), V3.scale(fwd, v[2]));
+    return {
+      pos: [-R.DRIVER_OFFSET_M, jeep.y + R.CAMERA_HEIGHT_M + jeep.suspensionOffset * 0.45, jeep.z],
+      chassis: { right, up, fwd },
+      head: { right: headRight, up: headUp, fwd: headFwd },
+      right: toWorld(headRight), up: toWorld(headUp), fwd: toWorld(headFwd),
+    };
+  }
+
+  function drawObjects(prog, chunks, elapsed) {
+    setUniforms(prog, NO_BRIDGE);
+    for (const chunk of chunks) draw(chunk.props);
+    for (const can of state.canisters) {
+      if (can.collected || can.z < chunks[0].z0 || can.z > chunks[chunks.length - 1].z1) continue;
+      const a = elapsed * 1.5 + can.id;
+      const y = can.y + 0.1 + Math.sin(elapsed * 3.5 + can.id) * 0.16;
+      setUniforms(prog, { uModel: basisMatrix([Math.cos(a), 0, Math.sin(a)], [0, 1, 0], [-Math.sin(a), 0, Math.cos(a)], [0, y, can.z]) });
+      draw(meshes.canister);
+    }
+    setUniforms(prog, { uModel: IDENTITY });
+    for (const bridge of state.bridges) {
+      if (bridge.collapseAnim >= 1 || bridge.endM < chunks[0].z0 || bridge.startM > chunks[chunks.length - 1].z1) continue;
+      const sway = Math.sin(bridge.swayPhase) * 0.22 * Math.min(1, bridge.sag);
+      setUniforms(prog, { uBridge: [bridge.startM, bridge.endM, bridge.sag, sway], uBridgeDrop: bridge.collapseAnim ** 2 * 26 });
+      draw(world.bridges.get(bridge.id));
+    }
+    setUniforms(prog, NO_BRIDGE);
+  }
+
+  /** Orthographic sun view around the road ahead, snapped to texels to stop shimmer. */
+  function shadowMatrix(sunDir, cam) {
+    const right = V3.norm(V3.cross([0, 1, 0], sunDir));
+    const up = V3.cross(sunDir, right);
+    const center = [0, cam.pos[1], cam.pos[2] + R.SHADOW_RADIUS_M * 0.75];
+    const texel = (R.SHADOW_RADIUS_M * 2) / R.SHADOW_SIZE;
+    const snap = (v) => Math.round(v / texel) * texel;
+    const k = 1 / R.SHADOW_RADIUS_M;
+    const depth = 1 / 140;
+    return new Float32Array([
+      right[0] * k, up[0] * k, -sunDir[0] * depth, 0,
+      right[1] * k, up[1] * k, -sunDir[1] * depth, 0,
+      right[2] * k, up[2] * k, -sunDir[2] * depth, 0,
+      -snap(V3.dot(right, center)) * k, -snap(V3.dot(up, center)) * k, V3.dot(sunDir, center) * depth, 1,
+    ]);
+  }
+
+  function drawPrecip(count, box, shift, velocity, shape, color, frameUniforms) {
+    if (count < 1) return;
+    use(programs.precip, frameUniforms, { uBox: box, uShift: shift, uVel: velocity, uShape: shape, uColor: color });
+    gl.bindVertexArray(seeds.vao);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, Math.floor(count));
+  }
+
+  function drawSprites(cam, env, fogColor, light, frameUniforms, elapsed) {
+    let n = 0;
+    const put = (x, y, z, size, rgb, alpha) => {
+      if (n >= MAX_SPRITES || alpha <= 0.004) return;
+      spriteData.set([x, y, z, size, rgb[0], rgb[1], rgb[2], alpha], n * 8);
+      n++;
+    };
+    if (env.mist > 0.15) {
+      // Fog banks drifting across the road, farthest first
+      const gap = 5;
+      const first = Math.floor(cam.pos[2] / gap);
+      for (let i = R.FOG_WISPS; i >= 0; i--) {
+        const id = first + i;
+        const z = id * gap;
+        const away = z - cam.pos[2];
+        const x = (hash01(id * 3.1) - 0.5) * 26 + Math.sin(elapsed * 0.22 + id) * 3;
+        const fade = smoothstep01((away - 7) / 16) * (1 - smoothstep01((away - 90) / 70));
+        put(x, getBaseTerrainY(z) + 0.8 + hash01(id) * 1.4, z, 5 + hash01(id * 7) * 5, V3.scale(fogColor, 1.9), env.mist * 0.55 * fade);
+      }
+    }
+    for (const p of state.particles) {
+      const rgb = linearColor(p.color.match(/\d+/g).slice(0, 3).map(Number));
+      const life = Math.max(0, p.life / p.maxLife);
+      put(p.x * 1.15, p.y, p.z, p.size * (0.05 + (1 - life) * 0.1), rgb.map((v, i) => v * light[i]), life * 0.8);
+    }
+    if (!n) return;
+    use(programs.sprite, frameUniforms, { uLight: WHITE });
+    gl.bindBuffer(gl.ARRAY_BUFFER, sprites.buffer);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, spriteData.subarray(0, n * 8));
+    gl.bindVertexArray(sprites.vao);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
+  }
+
+  function drawCockpit(cam, proj, lighting, env, elapsed, fogColor) {
+    const jeep = state.jeep;
+    const { right, up, fwd } = cam.chassis;
+    const shake = Math.min(1, Math.abs(jeep.speed) / CONFIG.MAX_FORWARD_SPEED);
+    const bob = [
+      Math.sin(elapsed * 17) * 0.0012 * shake,
+      jeep.suspensionOffset * 0.018 + Math.sin(elapsed * 23) * 0.0016 * shake,
+      0,
+    ];
+    const offset = V3.add(V3.add(V3.scale(right, bob[0]), V3.scale(up, bob[1])), V3.scale(fwd, bob[2]));
+    const body = basisMatrix(right, up, fwd, offset);
+    const viewProj = multiplyMatrix(proj, viewMatrix(cam.right, cam.up, cam.fwd, [0, 0, 0]));
+    // Drawn relative to the eye, so no fog, shadows, or headlights apply
+    const base = {
+      ...lighting, ...NO_BRIDGE, uViewProj: viewProj, uModel: body,
+      uCam: [0, 0, 0], uFog: [0, 0, 0, 0], uHead: [0, 0, 0, 0], uShadowOn: 0,
+    };
+    const prog = programs.object;
+    use(prog, base);
+    draw(meshes.exterior);
+    setUniforms(prog, { uTint: V3.scale(fogColor, 1.2), uWet: 0 });
+    draw(meshes.mirrors);
+
+    // Cabin: shaded by the roof, with a warm glow from the gauges after dark
+    const cabin = 0.16 * env.night;
+    setUniforms(prog, {
+      uTint: WHITE,
+      uSunCol: V3.scale(lighting.uSunCol, 0.42),
+      uSkyAmb: V3.add(V3.scale(lighting.uSkyAmb, 0.85), [cabin * 0.8, cabin * 0.75, cabin * 0.8]),
+      uGroundAmb: V3.add(V3.scale(lighting.uGroundAmb, 0.6), [cabin * 1.5, cabin * 1.1, cabin * 0.7]),
+    });
+    draw(meshes.interior);
+
+    const sweep = 0.1 + 1.85 * (0.5 - 0.5 * Math.cos(wiperPhase));
+    for (const [x, y] of WIPER_PIVOTS) {
+      const alongX = [Math.cos(sweep), Math.sin(sweep), -Math.sin(sweep) * 0.3226];
+      const alongY = [-Math.sin(sweep), Math.cos(sweep), -Math.cos(sweep) * 0.3226];
+      setUniforms(prog, { uModel: multiplyMatrix(body, basisMatrix(alongX, alongY, [0, 0, 1], glassPoint(x, y, 0.004))) });
+      draw(meshes.wiper);
+    }
+
+    // Wheel and hands turn together with road feedback
+    const busy = state.mode === "playing" ? shake : 0;
+    const turn = jeep.roll * 2.2 + busy * (Math.sin(elapsed * 2.1) * 0.05 + Math.sin(elapsed * 5.3) * 0.022 + Math.sin(elapsed * 27) * 0.006);
+    const ct = Math.cos(WHEEL.tilt);
+    const st = Math.sin(WHEEL.tilt);
+    const planeUp = [0, ct, st];
+    const toDriver = [0, st, -ct];
+    const wx = V3.add([Math.cos(turn), 0, 0], V3.scale(planeUp, -Math.sin(turn)));
+    const wy = V3.add([Math.sin(turn), 0, 0], V3.scale(planeUp, Math.cos(turn)));
+    const wheel = basisMatrix(wx, wy, toDriver, WHEEL.center);
+    setUniforms(prog, { uModel: multiplyMatrix(body, wheel) });
+    draw(meshes.wheel);
+    for (const side of [-1, 1]) {
+      const w = wristInWheel(side);
+      const wrist = V3.add(WHEEL.center, V3.add(V3.add(V3.scale(wx, w[0]), V3.scale(wy, w[1])), V3.scale(toDriver, w[2])));
+      const arm = V3.sub([side * ELBOW[0], ELBOW[1], ELBOW[2]], wrist);
+      const axis = V3.norm(arm);
+      const sideAxis = V3.norm(V3.cross([0, 1, 0], axis));
+      setUniforms(prog, { uModel: multiplyMatrix(body, basisMatrix(sideAxis, V3.cross(axis, sideAxis), arm, wrist)) });
+      draw(meshes.sleeve);
+    }
+
+    use(programs.screen, { uViewProj: viewProj, uModel: body });
+    for (const panel of panels) {
+      setUniforms(programs.screen, { uImage: panel.unit });
+      draw(panel.mesh);
+    }
+  }
+
+  function render(env) {
+    if (!world || gl.isContextLost()) return;
+    const jeep = state.jeep;
+    const elapsed = state.elapsedTime;
+    const dt = Math.max(0, Math.min(0.1, elapsed - lastTime));
+    lastTime = elapsed;
+    const cam = cameraFor(jeep);
+
+    const aspect = width / height;
+    let fy = 1 / Math.tan((R.FOV_Y_DEG * Math.PI) / 360);
+    if (fy / aspect > R.MAX_HORIZONTAL_SCALE) fy = R.MAX_HORIZONTAL_SCALE * aspect;
+    const fx = fy / aspect;
+    const lens = [fx, fy, R.HORIZON_SHIFT];
+    const viewProj = multiplyMatrix(projectionMatrix(fx, fy, R.HORIZON_SHIFT, 0.3, 700), viewMatrix(cam.right, cam.up, cam.fwd, cam.pos));
+
+    // Weather for this frame
+    const sunDir = [Math.sin(env.azim) * Math.cos(env.elev), Math.sin(env.elev), Math.cos(env.azim) * Math.cos(env.elev)];
+    const fogColor = linearColor(env.horizon);
+    const top = linearColor(env.top);
+    const sunColor = V3.scale(linearColor(env.light), env.power);
+    const skyAmb = V3.scale(V3.mix(fogColor, top, 0.4), env.ambient * 1.5);
+    const headPower = R.HEADLIGHT_POWER * smoothstep01((env.night - 0.25) / 0.4);
+    const wet = smoothstep01(env.rain * 1.6);
+    const lampDir = V3.norm(V3.sub(cam.chassis.fwd, V3.scale(cam.chassis.up, 0.06)));
+    const lamp = V3.add(V3.add(cam.pos, V3.scale(cam.chassis.fwd, 2.4)), [R.DRIVER_OFFSET_M, -0.75, 0]);
+    const shadowOn = quality && env.power > 0.35 ? 1 : 0;
+    const lighting = {
+      uCam: cam.pos, uSunDir: sunDir, uSunCol: sunColor, uSkyAmb: skyAmb,
+      uGroundAmb: V3.scale(skyAmb, 0.45), uFogCol: fogColor,
+      uFog: [R.CLEAR_FOG_DENSITY, R.MIST_DENSITY * env.mist, jeep.y - 0.5, elapsed],
+      uHead: [...lamp, headPower], uHeadDir: lampDir, uWet: wet, uShadowOn: shadowOn,
+      uShadowMat: shadowOn ? shadowMatrix(sunDir, cam) : IDENTITY, uNoise: 0, uShadow: 1,
+    };
+    const chunks = world.chunks.filter((c) => c.z1 > jeep.z - R.VIEW_BEHIND_M && c.z0 < jeep.z + R.VIEW_DISTANCE_M);
+
+    gl.disable(gl.BLEND);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+    gl.depthFunc(gl.LEQUAL);
+
+    if (shadowOn) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, shadowTarget);
+      gl.viewport(0, 0, R.SHADOW_SIZE, R.SHADOW_SIZE);
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      use(programs.depth, { uViewProj: lighting.uShadowMat });
+      const near = chunks.filter((c) => c.z0 < jeep.z + R.SHADOW_RADIUS_M * 2);
+      if (near.length) drawObjects(programs.depth, near, elapsed);
+    }
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, drawTarget);
+    gl.viewport(0, 0, width, height);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+
+    const frameUniforms = {
+      uViewProj: viewProj, uCam: cam.pos, uRight: cam.right, uUp: cam.up, uFwd: cam.fwd, uTime: elapsed, uNoise: 0,
+      uHead: lighting.uHead, uHeadDir: lampDir,
+    };
+    if (chunks.length) {
+      use(programs.terrain, lighting, {
+        uViewProj: viewProj, uBiomeEnd: world.biomeEnd, uSurface: surfaceColors, uSubsurface: subsurfaceColors,
+      });
+      for (const chunk of chunks) draw(chunk.terrain);
+      use(programs.object, lighting, { uViewProj: viewProj });
+      drawObjects(programs.object, chunks, elapsed);
+    }
+
+    // Sky last, only where nothing was drawn
+    use(programs.sky, frameUniforms, {
+      uTop: top, uFogCol: fogColor, uSunDir: sunDir, uSunCol: sunColor, uLens: lens,
+      uSky: [env.cloud, env.night, env.mist, elapsed], uHeadPower: headPower,
+    });
+    gl.bindVertexArray(emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
+    const light = skyAmb.map((v, i) => Math.min(1.4, v + sunColor[i] * 0.35));
+    drawSprites(cam, env, fogColor, light, frameUniforms, elapsed);
+
+    // Precipitation slants toward the windshield as the jeep speeds up
+    const rainBox = [26, 14, 30];
+    const rainFall = [1.5, -17, 0];
+    const snowBox = [26, 14, 30];
+    const snowFall = [0.9, -1.9, 0];
+    for (let i = 0; i < 3; i++) {
+      precipShift.rain[i] += rainFall[i] * dt;
+      precipShift.snow[i] += snowFall[i] * dt;
+    }
+    const glowUp = V3.mix(fogColor, WHITE, 0.25 + headPower * 0.05).map((v) => Math.pow(v, 1 / 2.2));
+    drawPrecip(R.RAIN_DROPS * env.rain, rainBox, precipShift.rain, [1.5, -17, -jeep.speed], [0.007, 0.034, 0], [...glowUp, 0.42], frameUniforms);
+    drawPrecip(R.SNOW_FLAKES * env.snow, snowBox, precipShift.snow, [0.9, -1.9, -jeep.speed], [0.022, 0.006, 0.5], [0.97, 0.98, 1, 0.85], frameUniforms);
+    const rush = Math.max(0, Math.abs(jeep.speed) / CONFIG.MAX_FORWARD_SPEED - 0.35);
+    drawPrecip(R.WIND_MOTES * rush, rainBox, [0, 0, 0], [0, 0, -jeep.speed], [0.01, 0.06, 0], [...glowUp, 0.3 * rush], frameUniforms);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, drawTarget);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, resolveTarget);
+    gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.generateMipmap(gl.TEXTURE_2D);
+
+    // Wipers run in the rain, then finish their sweep and park
+    const turnSoFar = wiperPhase % (Math.PI * 2);
+    if (env.rain > 0.04) wiperPhase = turnSoFar + dt * R.WIPER_RATE;
+    else if (turnSoFar > 0) wiperPhase = turnSoFar + dt * R.WIPER_RATE >= Math.PI * 2 ? 0 : turnSoFar + dt * R.WIPER_RATE;
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, width, height);
+    gl.disable(gl.DEPTH_TEST);
+    use(programs.glass, {
+      uScene: 2, uRight: cam.head.right, uUp: cam.head.up, uFwd: cam.head.fwd, uLens: lens,
+      uGlass: [env.rain, elapsed, Math.min(1, Math.abs(jeep.speed) / CONFIG.MAX_FORWARD_SPEED), aspect],
+      uWiper: [wiperPhase, R.WIPER_RATE],
+    });
+    gl.bindVertexArray(emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    if (frameCount++ % R.DASH_REDRAW_FRAMES === 0) {
+      for (const panel of panels) repaintPanel(panel, env);
+    }
+    gl.enable(gl.DEPTH_TEST);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    drawCockpit(cam, projectionMatrix(fx, fy, R.HORIZON_SHIFT, 0.05, 8), lighting, env, elapsed, fogColor);
+    gl.bindVertexArray(null);
+  }
+
+  return { resize, setTrack, lowerQuality, render };
+}

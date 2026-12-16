@@ -1,0 +1,592 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #0c1420;
+  color: #f4f7fb;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  user-select: none;
+}
+
+.game-container {
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+}
+
+#gameCanvas,
+#glCanvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.hidden {
+  display: none !important;
+}
+
+/* HUD */
+.hud {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  right: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px;
+  background: rgba(12, 19, 31, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 14px;
+  backdrop-filter: blur(10px);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  z-index: 10;
+}
+
+.hud-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 110px;
+}
+
+.hud-fuel-group {
+  min-width: 190px;
+  flex: 1 1 200px;
+  max-width: 280px;
+}
+
+.hud-status-group {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  min-width: auto;
+}
+
+.hud-label-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.hud-label {
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #9eb3cc;
+}
+
+.hud-value {
+  font-size: 1.15rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #ffffff;
+}
+
+.fuel-bar-track {
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+
+.fuel-bar-fill {
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #34d399, #fbbf24);
+  transition: width 0.12s linear, background-color 0.2s ease;
+}
+
+.fuel-bar-fill.low-fuel {
+  background: linear-gradient(90deg, #ef4444, #f97316);
+  animation: pulseFuel 0.7s infinite alternate;
+}
+
+@keyframes pulseFuel {
+  from {
+    opacity: 0.75;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.status-pill {
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+button.status-pill {
+  font-family: inherit;
+  cursor: pointer;
+}
+
+button.status-pill:disabled {
+  cursor: default;
+}
+
+.btn:focus-visible,
+.status-pill:focus-visible {
+  outline: 3px solid #fde68a;
+  outline-offset: 2px;
+}
+
+.status-off {
+  background: rgba(148, 163, 184, 0.18);
+  color: #cbd5e1;
+}
+
+.status-active {
+  background: rgba(16, 185, 129, 0.22);
+  border-color: rgba(52, 211, 153, 0.45);
+  color: #6ee7b7;
+}
+
+/* Controls Hint */
+.controls-hint {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  width: max-content;
+  max-width: calc(100vw - 32px);
+  gap: 10px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: rgba(12, 19, 31, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  font-size: 0.8rem;
+  color: #cbd5e1;
+  backdrop-filter: blur(8px);
+  z-index: 10;
+  pointer-events: none;
+  animation: hintFade 8s ease-in forwards; /* then clears the view of the gauges */
+}
+
+@keyframes hintFade {
+  0%,
+  85% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+/* Overlays & Modals */
+.overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  overflow-y: auto;
+  background: rgba(8, 13, 22, 0.58);
+  backdrop-filter: blur(6px);
+  z-index: 20;
+}
+
+.modal-card {
+  margin: auto; /* centers, but stays scrollable on short screens */
+  width: 100%;
+  max-width: 520px;
+  padding: 28px 30px;
+  border-radius: 18px;
+  background: rgba(15, 23, 38, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  text-align: center;
+}
+
+.eyebrow {
+  margin: 0 0 6px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #f59e0b;
+}
+
+.modal-card h1,
+.modal-card h2 {
+  margin: 0 0 12px;
+  font-size: 2.1rem;
+  line-height: 1.15;
+  color: #ffffff;
+}
+
+.modal-desc {
+  margin: 0 0 18px;
+  font-size: 0.97rem;
+  line-height: 1.5;
+  color: #cbd5e1;
+}
+
+.camera-box {
+  margin-bottom: 20px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  text-align: left;
+}
+
+.camera-box h2 {
+  margin: 0 0 6px;
+  font-size: 0.98rem;
+  color: #f8fafc;
+}
+
+.camera-box p {
+  margin: 0;
+  font-size: 0.86rem;
+  line-height: 1.45;
+  color: #b7c5d8;
+}
+
+.camera-feedback {
+  margin-top: 8px !important;
+  color: #fbbf24 !important;
+  font-weight: 600;
+}
+
+.modal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
+}
+
+.btn {
+  appearance: none;
+  border: 0;
+  border-radius: 10px;
+  padding: 11px 18px;
+  font-size: 0.95rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: transform 0.1s ease, filter 0.15s ease, background-color 0.15s ease;
+}
+
+.btn:hover {
+  filter: brightness(1.08);
+}
+
+.btn:active {
+  transform: translateY(1px);
+}
+
+.btn-primary {
+  background: linear-gradient(135deg, #f59e0b, #ea580c);
+  color: #ffffff;
+}
+
+.btn-secondary {
+  background: rgba(255, 255, 255, 0.12);
+  color: #f1f5f9;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+.btn-small {
+  padding: 6px 12px;
+  font-size: 0.82rem;
+  background: rgba(255, 255, 255, 0.14);
+  color: #f8fafc;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.start-controls-summary {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 14px;
+  font-size: 0.82rem;
+  color: #9eb3cc;
+}
+
+.score-breakdown {
+  margin: 16px 0 22px;
+  display: grid;
+  gap: 8px;
+  text-align: left;
+  font-size: 0.95rem;
+  color: #dbeafe;
+}
+
+.score-row {
+  display: flex;
+  justify-content: space-between;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.start-test-note {
+  margin: 16px 0 8px;
+  font-size: 0.9rem;
+  color: #fde68a;
+}
+
+/* Route progress with gap (red) and bridge (amber) marks */
+.hud-route-group {
+  flex: 1 1 200px;
+  max-width: 320px;
+}
+
+.route-track {
+  position: relative;
+  height: 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.route-fill {
+  width: 0;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #38bdf8, #a5f3fc);
+}
+
+.route-mark {
+  position: absolute;
+  top: -2px;
+  width: 4px;
+  height: 14px;
+  border-radius: 2px;
+  background: #ef4444;
+}
+
+.route-mark-bridge {
+  background: #f59e0b;
+}
+
+/* Driving test */
+.lesson-card {
+  position: absolute;
+  top: 112px;
+  left: 16px;
+  width: 290px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: rgba(12, 19, 31, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  z-index: 10;
+}
+
+.lesson-card h2 {
+  margin: 8px 0 4px;
+  font-size: 1.2rem;
+}
+
+.lesson-card p {
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.4;
+  color: #dbe5f1;
+}
+
+.lesson-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.8rem;
+  color: #9eb3cc;
+}
+
+.lesson-phase {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-weight: 700;
+  color: #0c1420;
+  background: #7dd3fc;
+}
+
+.lesson-card[data-phase="try"] .lesson-phase {
+  background: #fbbf24;
+}
+
+.lesson-card[data-phase="pass"] .lesson-phase {
+  background: #4ade80;
+}
+
+.lesson-card[data-phase="fail"] .lesson-phase {
+  background: #fca5a5;
+}
+
+.lesson-keys {
+  display: flex;
+  gap: 8px;
+  margin: 12px 0;
+}
+
+.key-cap {
+  flex: 1;
+  padding: 7px 8px;
+  border-radius: 8px;
+  text-align: center;
+  font-size: 0.82rem;
+  color: #cbd5e1;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-bottom-width: 3px;
+  opacity: 0.4;
+}
+
+.key-cap.key-used {
+  opacity: 1;
+}
+
+.key-cap.key-down {
+  color: #0c1420;
+  background: #fbbf24;
+  border-color: #b45309;
+}
+
+.lesson-progress {
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.lesson-progress > div {
+  width: 0;
+  height: 100%;
+  background: #4ade80;
+}
+
+.lesson-pips {
+  display: flex;
+  gap: 5px;
+  margin: 10px 0 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.lesson-pips li {
+  flex: 1;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.lesson-pips .pip-now {
+  background: #fbbf24;
+}
+
+.lesson-pips .pip-done {
+  background: #4ade80;
+}
+
+.lesson-card .lesson-foot {
+  font-size: 0.78rem;
+  color: #9eb3cc;
+}
+
+.lesson-banner {
+  position: absolute;
+  top: 36%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  max-width: calc(100vw - 32px);
+  padding: 12px 22px;
+  border-radius: 12px;
+  font-size: 1.25rem;
+  font-weight: 700;
+  text-align: center;
+  color: #0c1420;
+  background: #fbbf24;
+  z-index: 11;
+}
+
+.lesson-banner[data-phase="pass"] {
+  background: #4ade80;
+}
+
+.lesson-banner[data-phase="fail"] {
+  background: #fca5a5;
+}
+
+/* Compact layout for small windows */
+@media (max-width: 760px), (max-height: 520px) {
+  .hud {
+    top: 8px;
+    left: 8px;
+    right: 8px;
+    gap: 8px 12px;
+    padding: 8px 12px;
+  }
+
+  .hud-group {
+    min-width: 0;
+  }
+
+  .hud-fuel-group {
+    flex-basis: 110px;
+    min-width: 110px;
+  }
+
+  .hud-value {
+    font-size: 0.95rem;
+  }
+
+  .lesson-card {
+    top: 96px;
+    left: 8px;
+    width: 230px;
+    padding: 10px 12px;
+  }
+
+  .controls-hint {
+    max-width: calc(100vw - 16px);
+    border-radius: 14px;
+    font-size: 0.7rem;
+    gap: 4px 8px;
+  }
+
+  .modal-card {
+    padding: 18px;
+  }
+
+  .modal-card h1,
+  .modal-card h2 {
+    font-size: 1.6rem;
+  }
+
+  .camera-box h2 {
+    font-size: 0.98rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fuel-bar-fill.low-fuel {
+    animation: none;
+  }
+}
