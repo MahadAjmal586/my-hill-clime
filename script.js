@@ -265,6 +265,27 @@ const CONFIG = {
     VIEW_TURN: 0.2,
   },
 
+  // Background music (music.js). Notes are MIDI numbers, null is a rest, 16 steps to a bar.
+  MUSIC: {
+    BPM: 104,
+    MASTER_GAIN: 2.2,
+    DEFAULT_VOLUME: 60,
+    PAUSED_LEVEL: 0.35,
+    FADE_SEC: 0.35,
+    ECHO_FEEDBACK: 0.38,
+    LOOKAHEAD_SEC: 0.35,
+    TICK_MS: 60,
+    CHORDS: [[57, 60, 64, 67], [53, 57, 60, 64], [60, 64, 67, 71], [55, 59, 62, 69]],
+    ARP: [0, null, 2, null, 4, null, 3, 1, null, 2, null, 5, 4, null, 3, null],
+    BASS: [0, null, 0, 0, null, 0, 12, null, 0, null, 0, 0, null, 7, 12, null],
+    LEAD: [
+      76, null, null, null, null, null, 74, null, 72, null, null, null, 69, null, null, null,
+      72, null, null, null, null, null, 69, null, 67, null, null, null, null, null, null, null,
+      67, null, null, null, 71, null, null, null, 76, null, null, null, 74, null, 71, null,
+      74, null, null, null, null, null, null, null, 71, null, null, null, 67, null, null, null,
+    ],
+  },
+
   REPAIR_POSITIONS_M: [275, 530, 740, 925],
   SETTINGS_KEY: "terrainRun.settings",
   BEST_KEY: "terrainRun.bestEndlessM",
@@ -280,7 +301,7 @@ const CONFIG = {
     HORIZON_SHIFT: 0.16,          // lifts the horizon to make room for the dashboard
     CAMERA_HEIGHT_M: 1.75,
     DRIVER_OFFSET_M: 0.34,        // driver sits left of the jeep's center line
-    SHADOW_SIZE: 1024,
+    SHADOW_SIZE: 2048,
     SHADOW_RADIUS_M: 48,
     MSAA: 4,
     MIN_RENDER_SCALE: 0.45,
@@ -290,11 +311,18 @@ const CONFIG = {
     FOG_WISPS: 34,
     CLEAR_FOG_DENSITY: 0.0046,
     MIST_DENSITY: 0.036,
-    HEADLIGHT_POWER: 5.5,
+    HEADLIGHT_POWER: 7.5,
     WIPER_RATE: 4.6,
     DASH_REDRAW_FRAMES: 2,
     MIRROR_VIEW_M: 170,
     CHUNKS_PER_FRAME: 1,
+    EXPOSURE: 0.74,
+    FILM_GRAIN: 0.014,
+    SUN_SHAFTS: 0.5,
+    ANISOTROPY: 4,                // keeps the ground sharp at a glancing angle
+    CLUTTER_STEP_M: 0.45,         // spacing of pebbles and grass along the road edge
+    CLUTTER_VIEW_M: 60,
+    DETAIL_VIEW_M: 85,            // farther than this, plants and rocks use simpler models
   },
 
   // Time of day and weather, blended between these course positions
@@ -372,7 +400,7 @@ const state = {
   score: 0,
   canistersCollected: 0,
   elapsedTime: 0,
-  settings: { game: "run", control: "keys", gears: "auto" },
+  settings: { game: "run", control: "keys", gears: "auto", music: "on", volume: CONFIG.MUSIC.DEFAULT_VOLUME },
   health: CONFIG.HEALTH.MAX,
   hitFlash: 0,
   level: 1,
@@ -472,6 +500,11 @@ const dom = {
   optionNote: document.getElementById("optionNote"),
   eyeLookNote: document.getElementById("eyeLookNote"),
   menuBtn: document.getElementById("menuBtn"),
+  musicBtn: document.getElementById("musicBtn"),
+  volumeSlider: document.getElementById("volumeSlider"),
+  skipLessonBtn: document.getElementById("skipLessonBtn"),
+  skipTestBtn: document.getElementById("skipTestBtn"),
+  startSkipTestBtn: document.getElementById("startSkipTestBtn"),
 };
 
 const ctx = dom.canvas.getContext("2d");
@@ -938,10 +971,10 @@ function startRun() {
 }
 
 /**
- * First-time drivers must pass the driving test before the real run unlocks.
+ * First-time drivers take the driving test before the real run, unless they skip it.
  */
 function startGame() {
-  if (hasPassedTest()) {
+  if (isTestSettled()) {
     startRun();
   } else {
     startTest();
@@ -2765,6 +2798,7 @@ function frame(timestamp) {
     syncDriveKeys(); // body control changes without key events
   }
   updateCrash(dt);
+  followGameMusic();
   // Equal sub-steps keep physics consistent on 30 Hz through 240 Hz displays (none when dt is 0)
   const steps = Math.ceil(dt / CONFIG.RENDER.PHYSICS_STEP - 1e-6);
   for (let i = 0; i < steps && state.mode === "playing"; i++) {
@@ -2798,6 +2832,9 @@ function syncDriveKeys() {
  */
 function bindEvents() {
   window.addEventListener("resize", resizeCanvas);
+  window.addEventListener("pointerdown", unlockMusic);
+  window.addEventListener("keydown", unlockMusic);
+  document.addEventListener("visibilitychange", updateMusic);
 
   window.addEventListener("keydown", (event) => {
     if (event.ctrlKey || event.metaKey || event.altKey) {
@@ -2815,6 +2852,10 @@ function bindEvents() {
       syncDriveKeys();
     } else if (event.code === "KeyC") {
       recalibrateEyeLook();
+    } else if (event.code === "KeyM" && !event.repeat) {
+      toggleMusic();
+    } else if (event.code === "KeyN" && !event.repeat) {
+      skipLesson();
     } else if (event.code === "KeyE") {
       shiftGear(1);
     } else if (event.code === "KeyQ") {
@@ -2872,15 +2913,27 @@ function bindEvents() {
   });
   dom.endTestBtn.addEventListener("click", startTest);
   dom.menuBtn.addEventListener("click", openMenu);
+  dom.musicBtn.addEventListener("click", toggleMusic);
+  dom.volumeSlider.addEventListener("input", () => changeSetting("volume", Number(dom.volumeSlider.value)));
+  dom.skipLessonBtn.addEventListener("click", () => {
+    dom.skipLessonBtn.blur();
+    skipLesson();
+  });
+  dom.skipTestBtn.addEventListener("click", skipTest);
+  dom.startSkipTestBtn.addEventListener("click", () => {
+    rememberTest("skipped");
+    updateStartScreen();
+  });
   dom.options.addEventListener("change", (event) => changeSetting(event.target.name, event.target.value));
 }
 
 /**
- * Apply and remember a menu choice: game mode, control method, or gearbox.
+ * Apply and remember a menu choice: game mode, control method, gearbox, or music.
  */
 function changeSetting(name, value) {
   state.settings[name] = value;
   if (name === "gears") updateAutoGear(state.jeep);
+  if (name === "music" || name === "volume") updateMusic();
   try {
     localStorage.setItem(CONFIG.SETTINGS_KEY, JSON.stringify(state.settings));
   } catch (err) {
@@ -2889,8 +2942,12 @@ function changeSetting(name, value) {
   updateOptions();
 }
 
+function toggleMusic() {
+  changeSetting("music", state.settings.music === "on" ? "off" : "on");
+}
+
 function loadSettings() {
-  const allowed = { game: ["run", "endless"], control: ["keys", "body"], gears: ["auto", "manual"] };
+  const allowed = { game: ["run", "endless"], control: ["keys", "body"], gears: ["auto", "manual"], music: ["on", "off"] };
   let saved = {};
   try {
     saved = JSON.parse(localStorage.getItem(CONFIG.SETTINGS_KEY)) || {};
@@ -2900,6 +2957,7 @@ function loadSettings() {
   for (const name in allowed) {
     if (allowed[name].includes(saved[name])) state.settings[name] = saved[name];
   }
+  if (saved.volume >= 0 && saved.volume <= 100) state.settings.volume = Number(saved.volume);
 }
 
 /**
@@ -2922,12 +2980,14 @@ function updateOptions() {
     line.textContent = text;
     return line;
   }));
+  setText(dom.musicBtn, `Music: ${state.settings.music === "on" ? "On" : "Off"} (M)`);
+  dom.volumeSlider.value = state.settings.volume;
   const body = control === "body";
   dom.playNoCameraBtn.classList.toggle("hidden", body);
   dom.eyeLookNote.classList.toggle("hidden", body);
   setText(dom.enableCameraBtn, body ? "Turn On Camera and Start" : "Start With Eye Look");
   dom.enableCameraBtn.className = body ? "btn btn-primary" : "btn btn-secondary";
-  setText(dom.controlsHint, `${body ? "Lean: steer • ↑ Drive • ↓ Brake, reverse, nose down" : "↑ Drive • ↓ Brake, reverse, nose down • ← → Steer"} • ${gears === "manual" ? "E / Q: Shift • " : ""}T: Auto or manual • C: Recalibrate • P: Pause • Space: Restart`);
+  setText(dom.controlsHint, `${body ? "Lean: steer • ↑ Drive • ↓ Brake, reverse, nose down" : "↑ Drive • ↓ Brake, reverse, nose down • ← → Steer"} • ${gears === "manual" ? "E / Q: Shift • " : ""}T: Auto or manual • C: Recalibrate • M: Music • P: Pause • Space: Restart`);
 }
 
 /**

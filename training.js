@@ -1,5 +1,5 @@
 /**
- * Driving test: each lesson is demonstrated by an autopilot, then the player must do it.
+ * Driving test: each lesson is demonstrated by an autopilot, then the player does it or skips it.
  * Loaded before script.js; uses its CONFIG, state, dom, and physics at run time.
  */
 
@@ -135,39 +135,51 @@ const FAIL_HINTS = {
   "Out of Fuel": "You ran out of fuel. Head straight for the red can.",
 };
 
-let passedThisSession = false;
+let testResultThisSession = null;
 
-function hasPassedTest() {
-  if (passedThisSession) return true;
+/** "yes" once the test is passed, "skipped" when the player chose not to take it, otherwise null. */
+function getTestResult() {
+  if (testResultThisSession) return testResultThisSession;
   try {
-    return localStorage.getItem(CONFIG.TRAINING.STORAGE_KEY) === "yes";
+    const saved = localStorage.getItem(CONFIG.TRAINING.STORAGE_KEY);
+    return saved === "yes" || saved === "skipped" ? saved : null;
   } catch (err) {
-    return false; // storage blocked: the pass only lasts for this visit
+    return null; // storage blocked: the result only lasts for this visit
   }
 }
 
-function rememberTestPassed() {
-  passedThisSession = true;
+/** True when the player goes straight to the real run. */
+function isTestSettled() {
+  return getTestResult() !== null;
+}
+
+function rememberTest(result) {
+  if (getTestResult() === "yes") return; // skipping a retake never takes the pass away
+  testResultThisSession = result;
   try {
-    localStorage.setItem(CONFIG.TRAINING.STORAGE_KEY, "yes");
+    localStorage.setItem(CONFIG.TRAINING.STORAGE_KEY, result);
   } catch (err) {
-    // storage blocked: passedThisSession still unlocks the run
+    // storage blocked: testResultThisSession still unlocks the run
   }
 }
 
 /**
- * Tell new drivers about the test, and offer a retake to those who passed.
+ * Tell new drivers about the test and let them skip it, or offer it again to everyone else.
  */
 function updateStartScreen() {
-  const passed = hasPassedTest();
-  dom.startTestNote.textContent = passed
+  const result = getTestResult();
+  dom.startTestNote.textContent = result === "yes"
     ? "Driving test passed. You go straight to the real run."
-    : `First comes a short driving test: ${LESSONS.length} quick lessons. Pass them all to unlock the run.`;
-  dom.retakeTestBtn.classList.toggle("hidden", !passed);
+    : result === "skipped"
+    ? "Driving test skipped. You go straight to the real run."
+    : `First comes a short driving test: ${LESSONS.length} quick lessons.`;
+  dom.startSkipTestBtn.classList.toggle("hidden", result !== null);
+  dom.retakeTestBtn.classList.toggle("hidden", result === null);
+  setText(dom.retakeTestBtn, result === "yes" ? "Retake the driving test" : "Take the driving test");
 }
 
 function startTest() {
-  state.training = { index: 0, phase: "demo", timer: 0, airTilt: 0, fails: 0, message: "" };
+  state.training = { index: 0, phase: "demo", timer: 0, airTilt: 0, fails: 0, skipped: 0, message: "" };
   setTrack(TRACKS.training);
   dom.lessonPips.textContent = "";
   for (const lesson of LESSONS) {
@@ -230,8 +242,7 @@ function stepTraining(dt) {
   }
   if (training.phase === "pass") {
     if (training.timer <= RESULT_SEC) return;
-    if (training.index + 1 < LESSONS.length) beginLesson(training.index + 1, "demo");
-    else completeTest();
+    nextLesson();
     return;
   }
 
@@ -265,18 +276,38 @@ function skipDemoOrRetryLesson() {
   }
 }
 
+function nextLesson() {
+  const next = state.training.index + 1;
+  if (next < LESSONS.length) beginLesson(next, "demo");
+  else completeTest();
+}
+
+/** Move on without passing the current lesson. */
+function skipLesson() {
+  if (!state.training || state.mode !== "playing") return;
+  if (state.training.phase !== "pass") state.training.skipped += 1;
+  nextLesson();
+}
+
+/** Leave the test for good and start the real run. */
+function skipTest() {
+  rememberTest("skipped");
+  updateStartScreen();
+  startRun();
+}
+
 function completeTest() {
-  const { fails } = state.training;
-  rememberTestPassed();
+  const { fails, skipped } = state.training;
+  rememberTest(skipped ? "skipped" : "yes");
   updateStartScreen();
   state.training = null;
   state.mode = "testpassed";
   dom.lessonCard.classList.add("hidden");
   dom.lessonBanner.classList.add("hidden");
   dom.endReason.textContent = "Driving test";
-  dom.endTitle.textContent = "YOU PASSED!";
+  dom.endTitle.textContent = skipped ? "TEST FINISHED" : "YOU PASSED!";
   showEndScreen(
-    [["Lessons passed", `${LESSONS.length} of ${LESSONS.length}`], ["Retries", String(fails)]],
+    [["Lessons passed", `${LESSONS.length - skipped} of ${LESSONS.length}`], ["Retries", String(fails)]],
     "Start the real run (Space)"
   );
 }

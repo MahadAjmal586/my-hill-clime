@@ -103,6 +103,10 @@
       <div class="lesson-progress"><div id="lessonProgress"></div></div>
       <ol id="lessonPips" class="lesson-pips" aria-hidden="true"></ol>
       <p id="lessonFoot" class="lesson-foot"></p>
+      <div class="lesson-actions">
+        <button id="skipLessonBtn" class="btn btn-small" type="button">Skip lesson (N)</button>
+        <button id="skipTestBtn" class="btn btn-small" type="button">Skip all lessons</button>
+      </div>
     </aside>
     <div id="lessonBanner" class="lesson-banner hidden" role="status"></div>
 
@@ -132,6 +136,11 @@
             <label><input type="radio" name="gears" value="auto"><span>Auto</span></label>
             <label><input type="radio" name="gears" value="manual"><span>Manual</span></label>
           </fieldset>
+          <fieldset>
+            <legend>Music</legend>
+            <label><input type="radio" name="music" value="on"><span>On</span></label>
+            <label><input type="radio" name="music" value="off"><span>Off</span></label>
+          </fieldset>
         </form>
         <ul id="optionNote" class="option-note"></ul>
         <p id="cameraFeedback" class="camera-feedback hidden" role="status"></p>
@@ -145,6 +154,7 @@
         </p>
 
         <p id="startTestNote" class="start-test-note"></p>
+        <button id="startSkipTestBtn" class="btn btn-small" type="button">Skip the driving test</button>
         <button id="retakeTestBtn" class="btn btn-small hidden" type="button">Retake the driving test</button>
       </div>
     </section>
@@ -156,6 +166,8 @@
         <div class="pause-actions">
           <button id="resumeBtn" class="btn btn-primary" type="button">Resume (P)</button>
           <button id="pauseRestartBtn" class="btn btn-secondary" type="button">Restart Run</button>
+          <button id="musicBtn" class="btn btn-secondary" type="button">Music: On (M)</button>
+          <label class="volume-row">Volume <input id="volumeSlider" type="range" min="0" max="100" step="5"></label>
           <button id="exitBtn" class="btn btn-secondary" type="button">Exit Game</button>
         </div>
       </div>
@@ -177,9 +189,11 @@
   </div>
 
   <script src="renderer3d.js"></script>
+  <script src="scenery.js"></script>
   <script src="hazards.js"></script>
   <script src="body.js"></script>
   <script src="training.js"></script>
+  <script src="music.js"></script>
   <script src="script.js"></script>
 </body>
 </html>

@@ -330,10 +330,25 @@ button.status-pill:disabled {
   gap: 10px;
 }
 
+.volume-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 2px 4px;
+  font-size: 0.9rem;
+  color: #cbd5e1;
+}
+
+.volume-row input {
+  flex: 1;
+  min-width: 0;
+  accent-color: #f59e0b;
+}
+
 /* Start options */
 .options {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   gap: 10px;
 }
 
@@ -601,6 +616,13 @@ button.status-pill:disabled {
 .lesson-card .lesson-foot {
   font-size: 0.78rem;
   color: #9eb3cc;
+}
+
+.lesson-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
 }
 
 .lesson-banner {

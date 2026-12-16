@@ -86,7 +86,8 @@ const GLSL_LIGHT = `
 uniform vec3 uCam, uSunDir, uSunCol, uSkyAmb, uGroundAmb, uFogCol, uHeadDir;
 uniform vec4 uFog;   // x haze density, y mist density, z mist base height, w time
 uniform vec4 uHead;  // xyz position, w power
-uniform float uWet, uShadowOn;
+uniform float uWet, uShadowOn, uReflect; // uReflect: how much sky reaches this surface
+uniform vec3 uZenith;
 uniform mat4 uShadowMat;
 uniform sampler2D uNoise;
 uniform sampler2DShadow uShadow;
@@ -96,11 +97,17 @@ float shadowAt(vec3 wp) {
   vec3 s = (uShadowMat * vec4(wp, 1.0)).xyz * 0.5 + 0.5;
   vec2 e = abs(s.xy - 0.5);
   if (max(e.x, e.y) > 0.49 || s.z > 1.0) return 1.0;
-  s.z -= 0.0016;
-  const float o = 0.0007;
-  float lit = texture(uShadow, s + vec3(o, o, 0.0)) + texture(uShadow, s + vec3(-o, o, 0.0))
-            + texture(uShadow, s + vec3(o, -o, 0.0)) + texture(uShadow, s + vec3(-o, -o, 0.0));
-  return mix(lit * 0.25, 1.0, smoothstep(0.4, 0.49, max(e.x, e.y)));
+  s.z -= 0.0012;
+  float o = 1.25 / float(textureSize(uShadow, 0).x);
+  float lit = 0.0;
+  for (int i = 0; i < 9; i++) lit += texture(uShadow, s + vec3(vec2(i % 3 - 1, i / 3 - 1) * o, 0.0));
+  return mix(lit / 9.0, 1.0, smoothstep(0.4, 0.49, max(e.x, e.y)));
+}
+
+// What a mirror-like surface sees in direction r
+vec3 skyMirror(vec3 r) {
+  vec3 above = mix(uFogCol, uZenith, smoothstep(0.0, 0.7, r.y));
+  return mix(uGroundAmb * 0.5, above, smoothstep(-0.12, 0.1, r.y));
 }
 
 vec3 shade(vec3 wp, vec3 n, vec3 albedo, float gloss, float spec) {
@@ -109,8 +116,10 @@ vec3 shade(vec3 wp, vec3 n, vec3 albedo, float gloss, float spec) {
   vec3 ambient = mix(uGroundAmb, uSkyAmb, n.y * 0.5 + 0.5);
   float power = mix(10.0, 220.0, gloss);
   float shine = pow(max(dot(n, normalize(v + uSunDir)), 0.0), power) * spec * (1.0 + gloss * 7.0);
-  float rim = pow(1.0 - max(dot(n, v), 0.0), 5.0) * spec;
-  vec3 c = albedo * (ambient + uSunCol * sun) + uSunCol * shine * step(0.001, sun) + uSkyAmb * rim * 1.6;
+  float fresnel = pow(1.0 - max(dot(n, v), 0.0), 5.0);
+  float mirror = gloss * gloss * (0.05 + 0.6 * fresnel) * uReflect;
+  vec3 c = albedo * (ambient + uSunCol * sun) + uSunCol * shine * min(sun * 4.0, 1.0);
+  c = mix(c, skyMirror(reflect(-v, n)), mirror);
   if (uHead.w > 0.01) {
     vec3 toLamp = uHead.xyz - wp;
     float dist = length(toLamp);
@@ -141,7 +150,12 @@ vec3 fogged(vec3 c, vec3 wp) {
 `;
 
 const GLSL_TONE = `
+uniform float uExposure;
+// Filmic curve; very bright color washes toward white as it does on camera
 vec3 tone(vec3 c) {
+  c *= uExposure;
+  float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  c = mix(c, vec3(luma), 0.1 + 0.3 * smoothstep(0.5, 2.5, luma));
   c = clamp(c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
   return pow(c, vec3(1.0 / 2.2));
 }
@@ -156,10 +170,11 @@ layout(location = 3) in vec2 aMat;
 uniform mat4 uViewProj, uModel;
 uniform vec4 uBridge;      // start z, end z, sag, sway
 uniform float uBridgeDrop; // meters the deck has fallen
-out vec3 vPos, vNormal, vColor;
+out vec3 vPos, vNormal, vColor, vLocal;
 out vec2 vMat;
 void main() {
   vec3 p = aPos;
+  vLocal = aPos;
   if (uBridge.y > uBridge.x) {
     float arc = sin(3.14159 * clamp((p.z - uBridge.x) / (uBridge.y - uBridge.x), 0.0, 1.0));
     float loose = fract(sin(floor(p.z * 2.0) * 12.99) * 437.5);
@@ -175,14 +190,45 @@ void main() {
 }`;
 
 const OBJECT_FS = `${GLSL_HEAD}${GLSL_LIGHT}${GLSL_TONE}
-in vec3 vPos, vNormal, vColor;
-in vec2 vMat; // gloss, glow
+in vec3 vPos, vNormal, vColor, vLocal;
+in vec2 vMat; // gloss (+2 stone or bark, +4 leaves), glow
 uniform vec3 uTint;
+uniform float uGrain; // leather and plastic grain inside the cabin
 out vec4 outColor;
+
+vec4 grainAt(vec3 p, vec3 side) {
+  return texture(uNoise, p.zy) * side.x + texture(uNoise, p.xz) * side.y + texture(uNoise, p.xy) * side.z;
+}
+
 void main() {
   vec3 albedo = vColor * uTint;
-  float gloss = clamp(vMat.x + uWet * 0.25, 0.0, 1.0);
-  vec3 c = shade(vPos, normalize(vNormal), albedo, gloss, 0.03 + gloss * 0.5);
+  vec3 n = normalize(vNormal);
+  float kind = vMat.x > 3.5 ? 2.0 : vMat.x > 1.5 ? 1.0 : 0.0;
+  float gloss = vMat.x - kind * 2.0;
+  if (kind > 0.5 || uGrain > 0.0) {
+    vec3 side = pow(abs(n), vec3(4.0));
+    side /= side.x + side.y + side.z;
+    if (kind < 0.5) {
+      vec4 g = mix(grainAt(vLocal * 17.0, side), grainAt(vLocal.yzx * 29.0 + 0.3, side.yzx), 0.5);
+      n = normalize(n + (g.rgb - 0.5) * vec3(1.0, 1.0, 0.35) * uGrain);
+      albedo *= 0.9 + g.g * 0.2;
+    } else if (kind < 1.5) {
+      vec4 wide = grainAt(vLocal * 0.31, side);
+      vec4 fine = grainAt(vLocal * 1.35, side);
+      n = normalize(n + (wide.rga - 0.5) * 0.75 + (fine.grg - 0.5) * 0.65);
+      albedo *= (0.5 + wide.g * 0.55 + fine.r * 0.45) * (0.72 + 0.28 * smoothstep(0.0, 0.14, wide.a));
+      albedo = mix(albedo, albedo * vec3(1.12, 1.0, 0.82), wide.r);
+    } else {
+      albedo *= 0.78 + 0.44 * grainAt(vLocal * 0.9, side).g;
+    }
+  }
+  gloss = clamp(gloss + uWet * 0.25, 0.0, 1.0);
+  vec3 c = shade(vPos, n, albedo, gloss, 0.02 + gloss * 0.5);
+  if (kind > 1.5) {
+    // Thin leaves glow a little when the sun is behind them
+    float through = pow(max(dot(normalize(vPos - uCam), uSunDir), 0.0), 3.0);
+    c += albedo * uSunCol * through * 0.5;
+  }
   outColor = vec4(tone(fogged(c + albedo * vMat.y, vPos)), 1.0);
 }`;
 
@@ -212,12 +258,24 @@ uniform vec3 uSurface[4];
 uniform vec3 uSubsurface[4];
 out vec4 outColor;
 
+// Rounded stones scattered in patches, thicker beyond the road
+float pebbles(vec2 p, vec4 w) {
+  float cell = texture(uNoise, p * 0.43).a;
+  float patchy = texture(uNoise, p * 0.071 + 0.4).g;
+  float much = dot(w, vec4(0.2, 0.04, 0.2, 0.55)) + smoothstep(3.6, 6.5, abs(p.x)) * 0.16;
+  return smoothstep(0.3, 0.75, cell) * smoothstep(1.0 - much, 1.14 - much, patchy + 0.18);
+}
+
 float bump(vec2 p, vec4 w) {
   vec4 a = texture(uNoise, p * 0.13);
   vec4 b = texture(uNoise, p * 0.53);
   float ripple = sin(p.y * 5.5 + a.r * 14.0 + p.x * 0.8) * 0.5 + 0.5;
-  return w.x * (ripple * 0.05 + b.g * 0.05) + w.y * (a.g * 0.22 + b.r * 0.05)
-       + w.z * (a.r * 0.2 + b.g * 0.1) + w.w * (b.r * 0.14 + a.a * 0.2 + a.r * 0.2);
+  // Two wheel ruts with pushed-up edges
+  float rut = (abs(p.x) - 1.0) / 0.3;
+  float track = (rut * rut * 1.6 - 1.0) * exp(-rut * rut) * 0.06;
+  return track + pebbles(p, w) * 0.035
+       + w.x * (ripple * 0.05 + b.g * 0.05) + w.y * (a.g * 0.22 + b.r * 0.05)
+       + w.z * (a.r * 0.2 + b.g * 0.1) + w.w * (b.r * 0.14 + a.a * 0.12 + a.r * 0.2);
 }
 
 void main() {
@@ -258,22 +316,39 @@ void main() {
     albedo *= 0.78 + big.g * 0.44;
     albedo *= 0.88 + fine.b * 0.24;
 
+    // Real dunes are paler and redder than the map color
+    albedo = mix(albedo, albedo * vec3(0.8, 0.77, 1.22), w.x);
+    albedo = mix(albedo, albedo * vec3(0.78, 0.92, 1.05), w.z);
+    // Scrub, moss, and lichen away from the wheels
+    float wild = smoothstep(5.0, 8.5, x) * (1.0 - steep);
+    float growth = smoothstep(0.46, 0.62, big.r * 0.55 + mid.g * 0.45);
+    albedo = mix(albedo, vec3(0.085, 0.1, 0.032) * (0.6 + fine.g * 0.9), wild * growth * w.z * 0.9);
+    albedo = mix(albedo, vec3(0.2, 0.2, 0.12) * (0.6 + fine.g * 0.8), wild * growth * w.w * 0.5);
+    albedo = mix(albedo, vec3(0.27, 0.2, 0.12) * (0.7 + fine.g * 0.6), wild * growth * w.x * 0.45);
+    // Bare rock shows through snow on steep banks
+    albedo = mix(albedo, vec3(0.13, 0.14, 0.15) * (0.5 + mid.r), smoothstep(0.45, 0.75, steep + mid.a * 0.2) * w.y);
+
     // Rock cracks, snow blue shadows, mud puddles
-    albedo *= mix(1.0, 0.45 + 0.55 * smoothstep(0.02, 0.2, mid.a), w.w);
+    albedo *= mix(1.0, 0.6 + 0.4 * smoothstep(0.02, 0.16, mid.a), w.w);
+    float stones = pebbles(p, w) * (1.0 - smoothstep(30.0, 80.0, dist));
+    vec3 stone = mix(vec3(0.2, 0.18, 0.16), vec3(0.42, 0.37, 0.31), texture(uNoise, p * 0.19 + 0.7).r) * (0.65 + fine.r * 0.7);
+    albedo = mix(albedo, mix(stone, surface * 0.7, 0.35), stones * 0.85);
     albedo = mix(albedo, albedo * vec3(0.8, 0.9, 1.08), w.y * mid.g * 0.6);
     float puddle = smoothstep(0.66, 0.71, mid.g + ruts * 0.1 + uWet * 0.04) * (w.z + w.w * uWet * 0.5);
 
     // Packed road with tire tread pressed into the ruts
     albedo = mix(albedo, mix(sub, surface, 0.45) * (0.8 + mid.r * 0.3), road * 0.55 * (1.0 - w.y * 0.5));
     float tread = step(0.5, fract(p.y * 3.2 + x * 1.6)) * (1.0 - smoothstep(12.0, 34.0, dist));
-    albedo *= 1.0 - ruts * (0.28 + tread * 0.14);
+    albedo *= 1.0 - ruts * (0.28 + tread * 0.2);
+    // Hollows between bumps get less sky light
+    albedo *= mix(1.0, 0.7 + 0.6 * texture(uNoise, p * 0.53).g, 1.0 - smoothstep(20.0, 60.0, dist));
 
     float relief = (1.0 - smoothstep(25.0, 75.0, dist)) * (1.0 - puddle);
     if (relief > 0.01) {
-      const float e = 0.12;
+      float e = mix(0.035, 0.14, smoothstep(3.0, 30.0, dist));
       float h = bump(p, w);
       vec2 grad = vec2(bump(p + vec2(e, 0.0), w) - h, bump(p + vec2(0.0, e), w) - h) / e;
-      n = normalize(n - vec3(grad.x, 0.0, grad.y) * relief * 1.1);
+      n = normalize(n - vec3(grad.x, 0.0, grad.y) * relief * mix(0.75, 1.1, smoothstep(3.0, 30.0, dist)));
     }
 
     gloss = mix(gloss, 0.35, w.y);
@@ -297,9 +372,6 @@ void main() {
       albedo = mix(albedo, sub * 0.22, puddle);
       gloss = mix(gloss, 0.95, puddle);
       spec = mix(spec, 0.5, puddle);
-      vec3 v = normalize(uCam - vPos);
-      float fres = 0.08 + 0.92 * pow(1.0 - max(dot(n, v), 0.0), 4.0);
-      albedo += uFogCol * fres * puddle * 0.45 / max(uSkyAmb.g + uSunCol.g * 0.4, 0.2);
     }
 
     // Snow sparkle
@@ -327,8 +399,30 @@ uniform float uHeadPower;
 uniform sampler2D uNoise;
 out vec4 outColor;
 
+// Sharp-crested mountain skyline
 float ridge(float a, float row, float scale) {
-  return texture(uNoise, vec2(a * scale, row)).r;
+  float big = texture(uNoise, vec2(a * scale, row)).r;
+  float mid = 1.0 - abs(texture(uNoise, vec2(a * scale * 2.7, row + 0.13)).g * 2.0 - 1.0);
+  float small = texture(uNoise, vec2(a * scale * 9.0, row + 0.31)).r;
+  return big * 0.62 + mid * 0.3 + small * 0.08;
+}
+
+float cloudAt(vec2 p, vec2 drift) {
+  vec2 bend = (texture(uNoise, p * 0.11 + drift).rg - 0.5) * 0.9;
+  p += bend;
+  return texture(uNoise, p * 0.042 + drift).r * 0.52 + texture(uNoise, p * 0.12 + drift * 1.7).g * 0.26
+       + texture(uNoise, p * 0.34 + drift * 2.6).r * 0.14 + texture(uNoise, p * 0.95 + drift * 4.0).g * 0.08;
+}
+
+// Slopes facing the sun are lit, hollows are dark, and high ground keeps its snow
+vec3 mountain(float a, float y, float crest, float row, float scale, vec3 stone, vec3 haze, float amount) {
+  float turn = sin(a - atan(uSunDir.x, uSunDir.z));
+  float face = texture(uNoise, vec2(a * scale * 5.0 + y * 1.5, y * 6.0 + row)).r - texture(uNoise, vec2(a * scale * 5.0 + y * 1.5 + 0.012, y * 6.0 + row)).r;
+  float crag = texture(uNoise, vec2(a * 5.0, y * 16.0)).g;
+  float lit = clamp(0.42 - turn * 0.2 + face * 7.0 + (crag - 0.5) * 0.5, 0.0, 1.0);
+  float snow = smoothstep(0.62, 0.86, y / max(crest, 0.02) + (crag - 0.5) * 0.45) * smoothstep(0.07, 0.14, crest);
+  vec3 c = mix(stone, uFogCol * 0.75, snow * 0.7) * (0.45 + lit * 0.9) + uSunCol * lit * mix(0.045, 0.2, snow);
+  return mix(c, haze, amount);
 }
 
 void main() {
@@ -353,18 +447,22 @@ void main() {
   // Two drifting cloud layers, lit toward the sun
   vec2 cp = dir.xz / (dir.y + 0.12);
   vec2 drift = vec2(uSky.w * 0.004, uSky.w * 0.002);
-  float puff = texture(uNoise, cp * 0.055 + drift).r * 0.65 + texture(uNoise, cp * 0.19 + drift * 2.0).g * 0.35;
-  float cover = smoothstep(0.66 - uSky.x * 0.4, 0.86 - uSky.x * 0.24, puff) * smoothstep(0.01, 0.2, y);
-  vec3 cloudCol = mix(uFogCol * 0.75, uFogCol * 1.15 + uSunCol * (0.07 + 0.2 * pow(toSun, 5.0)), puff);
-  col = mix(col, cloudCol, cover * 0.85);
+  float puff = cloudAt(cp, drift);
+  float edge = 0.61 - uSky.x * 0.3;
+  float cover = smoothstep(edge, edge + 0.16, puff) * smoothstep(0.01, 0.2, y);
+  // Sample again toward the sun: thicker that way means this part is in shade
+  vec2 sunward = normalize(uSunDir.xz / (uSunDir.y + 0.12) - cp + 1e-4) * 0.55;
+  float light = clamp(0.55 + (puff - cloudAt(cp + sunward, drift)) * 3.2 - smoothstep(edge, edge + 0.4, puff) * 0.3, 0.0, 1.0);
+  vec3 cloudCol = mix(uFogCol * 0.62, uFogCol * 1.02 + uSunCol * (0.2 + 0.35 * pow(toSun, 5.0)) * (1.0 - night * 0.6), light);
+  col = mix(col, cloudCol, cover * 0.92);
 
   // Layered mountain silhouettes
   float a = atan(dir.x, dir.z);
   float far = 0.035 + ridge(a, 0.21, 0.35) * 0.15;
   float near = 0.005 + ridge(a, 0.63, 0.6) * 0.12;
   vec3 stone = uTop * 0.3 + uFogCol * 0.12;
-  col = mix(col, mix(stone, uFogCol, 0.62), smoothstep(far + 0.002, far - 0.002, dir.y));
-  col = mix(col, mix(stone, uFogCol, 0.4), smoothstep(near + 0.002, near - 0.002, dir.y));
+  col = mix(col, mountain(a, dir.y, far, 0.21, 0.35, stone, uFogCol, 0.6), smoothstep(far + 0.0012, far - 0.0012, dir.y));
+  col = mix(col, mountain(a, dir.y, near, 0.63, 0.6, stone, uFogCol, 0.36), smoothstep(near + 0.0012, near - 0.0012, dir.y));
 
   // Haze and mist swallow the horizon, and headlights light the mist
   float veil = exp(-y * mix(16.0, 3.2, uSky.z));
@@ -453,6 +551,8 @@ uniform vec3 uLens;
 uniform vec4 uGlass; // rain, time, speed ratio, aspect
 uniform vec2 uWiper; // phase, rate
 uniform vec2 uHurt;  // body damage 0-1, hit flash 0-1
+uniform vec3 uSunSpot; // sun on screen in xy, shaft strength in z
+uniform float uFilm;   // film grain strength
 uniform sampler2D uNoise;
 out vec4 outColor;
 
@@ -531,6 +631,18 @@ void main() {
   vec3 glow = textureLod(uScene, uv, 4.0).rgb * 0.6 + textureLod(uScene, uv, 5.5).rgb * 0.4;
   col += max(glow - 0.55, 0.0) * 0.4;
 
+  // Shafts of light fan out from the sun wherever the view toward it is clear
+  if (uSunSpot.z > 0.01) {
+    vec2 stride = (uSunSpot.xy - uv) / 16.0;
+    float start = hash3(gl_FragCoord.xy).x;
+    vec3 shafts = vec3(0.0);
+    for (int i = 0; i < 16; i++) {
+      vec3 s = textureLod(uScene, clamp(uv + stride * (float(i) + start), 0.0, 1.0), 2.5).rgb;
+      shafts += max(s - 0.72, 0.0);
+    }
+    col += shafts / 16.0 * uSunSpot.z * smoothstep(1.1, 0.1, length((uSunSpot.xy - uv) * vec2(uGlass.w, 1.0)));
+  }
+
   // Windshield cracks spread from two impact points as the body takes damage
   if (uHurt.x > 0.3) {
     vec3 ray = uRight * (vNdc.x / uLens.x) + uUp * ((vNdc.y - uLens.z) / uLens.y) + uFwd;
@@ -550,6 +662,8 @@ void main() {
   vec2 v = vNdc * vec2(0.9, 0.8);
   col *= 1.0 - smoothstep(0.45, 1.5, length(v)) * (0.25 + uGlass.z * 0.5);
   col = mix(col, vec3(0.75, 0.05, 0.03), uHurt.y * smoothstep(0.35, 1.5, length(v)) * 0.75);
+  // Grain also hides banding in fog and dark skies
+  col += (hash3(gl_FragCoord.xy + fract(uGlass.y) * 91.0).x - 0.5) * uFilm;
   outColor = vec4(col, 1.0);
 }`;
 
@@ -637,8 +751,8 @@ class MeshBuilder {
     }
   }
 
-  /** Faceted boulder: a distorted octahedron split twice. */
-  boulder(center, radii, seed, colorAt, gloss = 0.12) {
+  /** Weathered boulder: an octahedron split `detail` times, then pushed around by noise. */
+  boulder(center, radii, seed, colorAt, gloss = 0.12, detail = 3) {
     const faces = [];
     const axes = [[1, 0, 0], [0, 0, 1], [-1, 0, 0], [0, 0, -1]];
     for (let i = 0; i < 4; i++) {
@@ -650,13 +764,19 @@ class MeshBuilder {
       const ca = V3.norm(V3.add(c, a));
       return [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]];
     });
+    const lump = (d, f) => (valueNoise(d[0] * f + seed, d[1] * f + d[2] * f * 0.7) + valueNoise(d[2] * f + seed + 31, d[0] * f * 0.7 - d[1] * f)) / 2;
     const place = (d) => {
-      const k = 0.72 + 0.5 * hash01(seed + Math.round(d[0] * 9) * 3.1 + Math.round(d[1] * 9) * 7.7 + Math.round(d[2] * 9) * 13.3);
+      const k = 0.6 + 0.5 * lump(d, 1.7) + 0.22 * lump(d, 4.3);
       return [center[0] + d[0] * radii[0] * k, center[1] + d[1] * radii[1] * k, center[2] + d[2] * radii[2] * k];
     };
-    for (const f of split(split(faces))) {
-      const mid = V3.norm(V3.add(V3.add(f[0], f[1]), f[2]));
-      this.tri(place(f[0]), place(f[1]), place(f[2]), colorAt(mid), { gloss, outward: center });
+    let list = faces;
+    for (let i = 0; i < detail; i++) list = split(list);
+    for (const f of list) {
+      const pts = f.map(place);
+      const flat = V3.norm(V3.cross(V3.sub(pts[1], pts[0]), V3.sub(pts[2], pts[0])));
+      const face = V3.dot(flat, f[0]) < 0 ? V3.scale(flat, -1) : flat;
+      // Between a smooth pebble and a chipped crag
+      f.forEach((d, i) => this.vertex(pts[i], V3.norm(V3.add(V3.scale(d, 0.8), face)), colorAt(d), GRAIN_STONE + gloss, 0));
     }
   }
 
@@ -848,109 +968,6 @@ function buildTerrainChunk(holes, z0, z1) {
     }
   }
   return data;
-}
-
-function addCactus(mesh, x, y, z, seed) {
-  const h = 2.2 + hash01(seed) * 2.4;
-  const green = hash01(seed + 1) > 0.5 ? "#4f7a43" : "#5d8549";
-  const opts = { sides: 9, gloss: 0.12, cap: false };
-  mesh.tube([x, y - 0.3, z], [x, y + h, z], 0.27, 0.22, green, opts);
-  mesh.tube([x, y + h, z], [x, y + h + 0.2, z], 0.22, 0.04, green, opts);
-  for (const side of [-1, 1]) {
-    if (hash01(seed + side * 3) < 0.25) continue;
-    const at = y + h * (0.35 + hash01(seed + side * 5) * 0.25);
-    const reach = x + side * 0.75;
-    const tip = at + 0.7 + hash01(seed + side) * 0.8;
-    mesh.tube([x, at, z], [reach, at + 0.12, z], 0.15, 0.15, green, opts);
-    mesh.tube([reach, at, z], [reach, tip, z], 0.16, 0.13, green, opts);
-    mesh.tube([reach, tip, z], [reach, tip + 0.13, z], 0.13, 0.02, green, opts);
-  }
-}
-
-function addPine(mesh, x, y, z, seed, snowy) {
-  const h = 4 + hash01(seed) * 5;
-  mesh.tube([x, y - 0.4, z], [x, y + h * 0.3, z], h * 0.035, h * 0.03, "#4a3524", { sides: 6, cap: false });
-  for (let i = 0; i < 4; i++) {
-    const base = y + h * (0.16 + i * 0.2);
-    const r = h * (0.24 - i * 0.047);
-    const lean = (hash01(seed + i) - 0.5) * 0.1;
-    mesh.tube([x + lean, base, z], [x, base + h * 0.3, z], r, 0.02, "#24463a", { sides: 8, cap: false });
-    if (snowy) {
-      mesh.tube([x + lean, base + h * 0.075, z], [x, base + h * 0.315, z], r * 0.78, 0.02, "#eef6fc", { sides: 8, cap: false, gloss: 0.3 });
-    }
-  }
-}
-
-function addDeadTree(mesh, x, y, z, seed) {
-  const bark = "#463527";
-  const h = 3 + hash01(seed) * 3;
-  const lean = (hash01(seed + 1) - 0.5) * 1.2;
-  const top = [x + lean, y + h, z];
-  mesh.tube([x, y - 0.4, z], top, 0.24, 0.07, bark, { sides: 7, cap: false });
-  for (let i = 0; i < 4; i++) {
-    const t = 0.45 + i * 0.14;
-    const a = hash01(seed + i * 4) * Math.PI * 2;
-    const from = [x + lean * t, y + h * t, z];
-    const len = 0.8 + hash01(seed + i) * 1.1;
-    mesh.tube(from, [from[0] + Math.cos(a) * len, from[1] + len * 0.7, from[2] + Math.sin(a) * len], 0.07, 0.015, bark, { sides: 5, cap: false });
-  }
-}
-
-function addGrassTuft(mesh, x, y, z, seed, color) {
-  for (let i = 0; i < 6; i++) {
-    const a = hash01(seed + i) * Math.PI * 2;
-    const h = 0.4 + hash01(seed + i * 2) * 0.6;
-    const r = 0.25 + hash01(seed + i * 3) * 0.25;
-    const side = [Math.sin(a) * 0.05, 0, -Math.cos(a) * 0.05];
-    const foot = [x + Math.cos(a) * 0.08, y - 0.05, z + Math.sin(a) * 0.08];
-    mesh.tri(V3.add(foot, side), V3.sub(foot, side), [x + Math.cos(a) * r, y + h, z + Math.sin(a) * r], color, {
-      normals: [[0, 1, 0], [0, 1, 0], [0, 1, 0]],
-    });
-  }
-}
-
-/** Roadside scenery for one chunk, seeded by position so it never changes between runs. */
-function addScenery(mesh, holes, z0, z1) {
-  for (let z = z0; z < z1; z += 1.6) {
-    for (const side of [-1, 1]) {
-      const seed = z * 3.7 + side * 91;
-      const pz = z + hash01(seed) * 1.6;
-      if (holes.some((h) => pz > h.startM - 4 && pz < h.endM + 4)) continue;
-      const spread = hash01(seed + 1);
-      const x = side * (8 + spread * spread * 55);
-      const y = terrainHeight(x, pz);
-      const pick = hash01(seed + 2);
-      const size = 0.35 + hash01(seed + 3) ** 2 * 1.7;
-      const biome = getBiomeAt(pz).id;
-      if (biome === "sand") {
-        if (pick < 0.2) addCactus(mesh, x, y, pz, seed);
-        else if (pick < 0.5) mesh.boulder([x, y, pz], [size, size * 0.7, size], seed, () => linearColor("#a8804f"));
-        else if (pick < 0.85) addGrassTuft(mesh, x, y, pz, seed, "#9a8a4c");
-      } else if (biome === "snow") {
-        if (pick < 0.5) addPine(mesh, x, y, pz, seed, true);
-        else if (pick < 0.66) mesh.boulder([x, y, pz], [size, size * 0.75, size], seed, (n) => linearColor(n[1] > 0.35 ? "#eef5fb" : "#76828d"));
-      } else if (biome === "mud") {
-        if (pick < 0.22) addDeadTree(mesh, x, y, pz, seed);
-        else if (pick < 0.34) addPine(mesh, x, y, pz, seed, false);
-        else if (pick < 0.85) addGrassTuft(mesh, x, y, pz, seed, "#5f6b35");
-      } else if (pick < 0.6) {
-        const tall = hash01(seed + 5) > 0.8 ? 3.2 : 0.9;
-        mesh.boulder([x, y, pz], [size * 1.3, size * 1.3 * tall, size * 1.2], seed, (n) => linearColor(n[1] > 0.4 ? "#8b9399" : "#646c72"));
-      } else if (pick < 0.7) {
-        addPine(mesh, x, y, pz, seed, false);
-      }
-    }
-  }
-  // Reflector posts mark the road edge, most useful at night
-  for (let z = Math.ceil(z0 / 20) * 20; z < z1; z += 20) {
-    if (holes.some((h) => z > h.startM - 2 && z < h.endM + 2)) continue;
-    for (const side of [-1, 1]) {
-      const x = side * 7.4; // just outside the bank that stops the jeep
-      const y = terrainHeight(x, z);
-      mesh.box([x, y + 0.45, z], [0.12, 1, 0.07], "#e8edf2");
-      mesh.box([x, y + 0.78, z - 0.04], [0.09, 0.16, 0.03], side < 0 ? "#ff7a1a" : "#ffd9a0", { glow: 1.1 });
-    }
-  }
 }
 
 /** Striped lip and warning posts: red for a gap, amber for a loose bridge. */
@@ -1830,6 +1847,10 @@ function createRenderer3D(canvas) {
   createTexture(0, gl.LINEAR_MIPMAP_LINEAR, gl.LINEAR, gl.REPEAT);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 256, 256, 0, gl.RGBA, gl.UNSIGNED_BYTE, createNoisePixels(256));
   gl.generateMipmap(gl.TEXTURE_2D);
+  const aniso = gl.getExtension("EXT_texture_filter_anisotropic");
+  if (aniso) {
+    gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(R.ANISOTROPY, gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+  }
 
   const shadowTexture = createTexture(1, gl.LINEAR, gl.LINEAR, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
@@ -1953,6 +1974,8 @@ function createRenderer3D(canvas) {
 
   /* ---- course geometry, built once per track */
 
+  const CHUNK_PARTS = ["terrain", "props", "scenery", "distant", "clutter"];
+  const NO_MESH = { count: 0 };
   const worlds = new Map();
   let world = null;
 
@@ -1967,9 +1990,10 @@ function createRenderer3D(canvas) {
   }
 
   function createWorld(source) {
-    const result = { source, chunks: [], builtTo: -80, bridges: new Map(), patches: new Map() };
+    const result = { source, chunks: [], pending: [], builtTo: -80, bridges: new Map(), patches: new Map() };
     const end = source.endless ? R.VIEW_DISTANCE_M + R.CHUNK_M : source.lengthM + R.VIEW_DISTANCE_M;
     while (result.builtTo < end) addChunk(result);
+    for (const job of result.pending.splice(0)) job();
     return result;
   }
 
@@ -1978,41 +2002,64 @@ function createRenderer3D(canvas) {
     gl.deleteVertexArray(mesh.vao);
   }
 
-  function disposeWorld(old) {
-    for (const chunk of old.chunks) {
-      deleteMesh(chunk.terrain);
-      deleteMesh(chunk.props);
+  function deleteChunk(chunk) {
+    chunk.gone = true;
+    for (const part of CHUNK_PARTS) {
+      if (chunk[part] !== NO_MESH) deleteMesh(chunk[part]);
     }
+  }
+
+  function disposeWorld(old) {
+    for (const chunk of old.chunks) deleteChunk(chunk);
     for (const mesh of [...old.bridges.values(), ...old.patches.values()]) deleteMesh(mesh);
   }
 
+  /**
+   * Append the next chunk. Its parts are queued in target.pending, so an endless course
+   * can build one part per frame, far out of sight, instead of pausing for all of them.
+   */
   function addChunk(target) {
     const { source } = target;
     const z = target.builtTo;
     const end = z + R.CHUNK_M;
-    const props = new MeshBuilder();
-    addScenery(props, source.holes, z, end);
-    for (const hole of source.holes) {
-      if (hole.startM >= z && hole.startM < end) addHazardMarkers(props, hole);
-    }
-    if (source.lengthM >= z && source.lengthM < end) addGoalArch(props, source.lengthM);
-    if (source.id === "training") {
-      const { STOP_ZONE, GATES, GATE_HALF_WIDTH } = CONFIG.TRAINING;
-      if (STOP_ZONE.startM >= z && STOP_ZONE.startM < end) addStopZone(props, STOP_ZONE);
-      addGates(props, GATES.filter((g) => g.z >= z && g.z < end), GATE_HALF_WIDTH);
-    }
-    target.chunks.push({ z0: z, z1: end, terrain: createMesh(buildTerrainChunk(source.holes, z, end)), props: createMesh(props.data) });
+    const chunk = { z0: z, z1: end };
+    for (const part of CHUNK_PARTS) chunk[part] = NO_MESH;
+    const build = (part, fill) => target.pending.push(() => {
+      if (chunk.gone) return;
+      const mesh = new MeshBuilder();
+      fill(mesh);
+      chunk[part] = createMesh(mesh.data);
+    });
+    target.pending.push(() => {
+      if (!chunk.gone) chunk.terrain = createMesh(buildTerrainChunk(source.holes, z, end));
+    });
+    build("props", (mesh) => {
+      // Signs and markers look the same at any distance
+      for (const hole of source.holes) {
+        if (hole.startM >= z && hole.startM < end) addHazardMarkers(mesh, hole);
+      }
+      if (source.lengthM >= z && source.lengthM < end) addGoalArch(mesh, source.lengthM);
+      if (source.id === "training") {
+        const { STOP_ZONE, GATES, GATE_HALF_WIDTH } = CONFIG.TRAINING;
+        if (STOP_ZONE.startM >= z && STOP_ZONE.startM < end) addStopZone(mesh, STOP_ZONE);
+        addGates(mesh, GATES.filter((g) => g.z >= z && g.z < end), GATE_HALF_WIDTH);
+      }
+    });
+    build("distant", (mesh) => addScenery(mesh, source.holes, z, end, true));
+    build("scenery", (mesh) => addScenery(mesh, source.holes, z, end, false));
+    build("clutter", (mesh) => addClutter(mesh, source.holes, z, end));
+    target.chunks.push(chunk);
     target.builtTo = end;
   }
 
   /** Endless course: build ahead a little each frame and free what is far behind. */
   function streamWorld(z) {
     if (!world.source.endless) return;
+    if (world.pending.length) world.pending.shift()();
     for (let i = 0; i < R.CHUNKS_PER_FRAME && world.builtTo < z + R.VIEW_DISTANCE_M + R.CHUNK_M; i++) addChunk(world);
     while (world.chunks.length && world.chunks[0].z1 < z - R.MIRROR_VIEW_M - 10) {
       const old = world.chunks.shift();
-      deleteMesh(old.terrain);
-      deleteMesh(old.props);
+      deleteChunk(old);
       for (const [store, live] of [[world.bridges, state.bridges], [world.patches, state.hazards]]) {
         for (const [id, mesh] of store) {
           if (live.some((item) => item.id === id)) continue;
@@ -2033,7 +2080,7 @@ function createRenderer3D(canvas) {
 
   const IDENTITY = basisMatrix([1, 0, 0], [0, 1, 0], [0, 0, 1]);
   const WHITE = [1, 1, 1];
-  const NO_BRIDGE = { uModel: IDENTITY, uTint: WHITE, uBridge: [0, 0, 0, 0], uBridgeDrop: 0 };
+  const NO_BRIDGE = { uModel: IDENTITY, uTint: WHITE, uGrain: 0, uExposure: R.EXPOSURE, uBridge: [0, 0, 0, 0], uBridgeDrop: 0 };
   const surfaceColors = new Float32Array(BIOME_LIST.flatMap((b) => linearColor(b.surface)));
   const subsurfaceColors = new Float32Array(BIOME_LIST.flatMap((b) => linearColor(b.subsurface)));
   const precipShift = { rain: [0, 0, 0], snow: [0, 0, 0] };
@@ -2070,9 +2117,16 @@ function createRenderer3D(canvas) {
     };
   }
 
-  function drawObjects(prog, chunks, elapsed) {
+  /** main is false for shadows and mirrors, which can do without the smallest details. */
+  function drawObjects(prog, chunks, elapsed, main = false) {
     setUniforms(prog, NO_BRIDGE);
-    for (const chunk of chunks) draw(chunk.props);
+    for (const chunk of chunks) {
+      draw(chunk.props);
+      const ahead = chunk.z0 - state.jeep.z;
+      const detailed = quality && chunk.z1 > state.jeep.z - 15 && ahead < R.DETAIL_VIEW_M;
+      draw(detailed && (main || prog === programs.depth) ? chunk.scenery : chunk.distant);
+      if (main && detailed && ahead < R.CLUTTER_VIEW_M) draw(chunk.clutter);
+    }
     for (const can of state.canisters) {
       if (can.collected || can.z < chunks[0].z0 || can.z > chunks[chunks.length - 1].z1) continue;
       const a = elapsed * 1.5 + can.id;
@@ -2160,7 +2214,7 @@ function createRenderer3D(canvas) {
       put(p.x, p.y, p.z, p.size * (0.05 + (1 - life) * 0.1), rgb.map((v, i) => v * light[i]), life * 0.8);
     }
     if (!n) return;
-    use(programs.sprite, frameUniforms, { uLight: WHITE });
+    use(programs.sprite, frameUniforms, { uLight: WHITE, uExposure: R.EXPOSURE });
     gl.bindBuffer(gl.ARRAY_BUFFER, sprites.buffer);
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, spriteData.subarray(0, n * 8));
     gl.bindVertexArray(sprites.vao);
@@ -2192,10 +2246,10 @@ function createRenderer3D(canvas) {
     // Cabin: shaded by the roof, with a warm glow from the gauges after dark
     const cabin = 0.16 * env.night;
     setUniforms(prog, {
-      uTint: WHITE,
+      uTint: WHITE, uGrain: 0.16, uReflect: 0.3,
       uSunCol: V3.scale(lighting.uSunCol, 0.42),
-      uSkyAmb: V3.add(V3.scale(lighting.uSkyAmb, 0.85), [cabin * 0.8, cabin * 0.75, cabin * 0.8]),
-      uGroundAmb: V3.add(V3.scale(lighting.uGroundAmb, 0.6), [cabin * 1.5, cabin * 1.1, cabin * 0.7]),
+      uSkyAmb: V3.add(V3.scale(lighting.uSkyAmb, 1.25), [cabin * 0.8, cabin * 0.75, cabin * 0.8]),
+      uGroundAmb: V3.add(V3.scale(lighting.uGroundAmb, 0.95), [cabin * 1.5, cabin * 1.1, cabin * 0.7]),
     });
     draw(meshes.interior);
 
@@ -2239,7 +2293,7 @@ function createRenderer3D(canvas) {
   function drawSky(basis, lens, lighting, env, top, headPower) {
     use(programs.sky, {
       uRight: basis.right, uUp: basis.up, uFwd: basis.fwd, uNoise: 0,
-      uTop: top, uFogCol: lighting.uFogCol, uSunDir: lighting.uSunDir, uSunCol: lighting.uSunCol, uLens: lens,
+      uExposure: R.EXPOSURE, uTop: top, uFogCol: lighting.uFogCol, uSunDir: lighting.uSunDir, uSunCol: lighting.uSunCol, uLens: lens,
       uSky: [env.cloud, env.night, env.mist, state.elapsedTime], uHeadPower: headPower, uHeadDir: lighting.uHeadDir,
     });
     gl.bindVertexArray(emptyVao);
@@ -2248,7 +2302,7 @@ function createRenderer3D(canvas) {
 
   function drawTerrain(chunks, lighting, viewProj) {
     use(programs.terrain, lighting, {
-      uViewProj: viewProj, uBiomeEnd: world.source.biome ? [1e5, 2e5, 3e5] : BIOME_LIST.slice(0, 3).map((b) => b.endM),
+      uExposure: R.EXPOSURE, uViewProj: viewProj, uBiomeEnd: world.source.biome ? [1e5, 2e5, 3e5] : BIOME_LIST.slice(0, 3).map((b) => b.endM),
       uCycle: world.source.endless ? BLOCK_M * BIOME_LIST.length : 0,
       uSurface: surfaceColors, uSubsurface: subsurfaceColors,
     });
@@ -2307,7 +2361,7 @@ function createRenderer3D(canvas) {
     const shadowOn = quality && env.power > 0.35 ? 1 : 0;
     const lighting = {
       uCam: cam.pos, uSunDir: sunDir, uSunCol: sunColor, uSkyAmb: skyAmb,
-      uGroundAmb: V3.scale(skyAmb, 0.45), uFogCol: fogColor,
+      uGroundAmb: V3.scale(skyAmb, 0.45), uFogCol: fogColor, uZenith: top, uReflect: 1,
       uFog: [R.CLEAR_FOG_DENSITY, R.MIST_DENSITY * env.mist, jeep.y - 0.5, elapsed],
       uHead: [...lamp, headPower], uHeadDir: lampDir, uWet: wet, uShadowOn: shadowOn,
       uShadowMat: shadowOn ? shadowMatrix(sunDir, cam) : IDENTITY, uNoise: 0, uShadow: 1,
@@ -2341,7 +2395,7 @@ function createRenderer3D(canvas) {
     if (chunks.length) {
       drawTerrain(chunks, lighting, viewProj);
       use(programs.object, lighting, { uViewProj: viewProj });
-      drawObjects(programs.object, chunks, elapsed);
+      drawObjects(programs.object, chunks, elapsed, true);
     }
 
     // Sky last, only where nothing was drawn
@@ -2387,6 +2441,13 @@ function createRenderer3D(canvas) {
     if (env.rain > 0.04) wiperPhase = turnSoFar + dt * R.WIPER_RATE;
     else if (turnSoFar > 0) wiperPhase = turnSoFar + dt * R.WIPER_RATE >= Math.PI * 2 ? 0 : turnSoFar + dt * R.WIPER_RATE;
 
+    // Where the sun sits on screen, and how strongly its light streams through the air
+    const ahead = V3.dot(sunDir, cam.fwd);
+    const sunX = (fx * V3.dot(sunDir, cam.right)) / Math.max(ahead, 0.01);
+    const sunY = (fy * V3.dot(sunDir, cam.up)) / Math.max(ahead, 0.01) + R.HORIZON_SHIFT;
+    const inView = smoothstep01((ahead - 0.15) / 0.3) * (1 - smoothstep01((Math.max(Math.abs(sunX), Math.abs(sunY)) - 1) / 0.8));
+    const shafts = quality * R.SUN_SHAFTS * inView * (1 - env.night * 0.9) * (1 - env.cloud * 0.5) * (1 - env.rain);
+
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, width, height);
     gl.disable(gl.DEPTH_TEST);
@@ -2394,6 +2455,7 @@ function createRenderer3D(canvas) {
       uScene: 2, uRight: cam.head.right, uUp: cam.head.up, uFwd: cam.head.fwd, uLens: lens,
       uGlass: [env.rain, elapsed, Math.min(1, Math.abs(jeep.speed) / CONFIG.MAX_FORWARD_SPEED), aspect],
       uWiper: [wiperPhase, R.WIPER_RATE], uHurt: [1 - state.health / CONFIG.HEALTH.MAX, state.hitFlash], uNoise: 0,
+      uSunSpot: [sunX * 0.5 + 0.5, sunY * 0.5 + 0.5, shafts], uFilm: R.FILM_GRAIN,
     });
     gl.bindVertexArray(emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
